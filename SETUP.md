@@ -14,7 +14,7 @@ Clients keep using the same access keys. With chaining on:
 - **Everything else is unchanged.** It still exits from VM A, and the company never sees those lookups.
 - **When the VPN session expires**, company access stops until someone logs in again. Everything else keeps working.
 
-> **Status:** version 1.1.0. The VPN login and connection were tried by hand against a real gateway; the tool itself has automated tests but hasn't been run on a real server yet. Plan for a maintenance window the first time.
+> **Status:** version 1.2.0. The VPN login and connection were tried by hand against a real gateway; the tool itself has automated tests but hasn't been run on a real server yet. Plan for a maintenance window the first time.
 
 **Time needed:** about 30 minutes, plus a re-login whenever the VPN session expires (often every 12 hours).
 
@@ -103,9 +103,23 @@ Don't run the login yet; the cookie should be fresh. Step 4 tells you when.
    sudo python3 anyconnect_chain.py setup --install-deps --server https://vpn.example.com --authgroup GROUP
    ```
 
-   It checks the server, installs missing packages (`openconnect`, `ipset`, `dnsmasq-base`, `dnsutils`, …), and then shows the login command for your computer.
+   It checks the server, installs missing packages (`openconnect`, `ipset`, `dnsmasq-base`, `dnsutils`, …), and installs the tool as `/usr/local/sbin/anyconnect-chain`. It doesn't log in. Success ends with:
 
-2. **On your computer, log in:**
+   ```text
+   Setup complete. Chaining is OFF; Outline clients have no company access yet.
+   ```
+
+   During setup, Outline's container is recreated once with the same keys and settings. Connected clients may need to reconnect. With chaining off, Outline works exactly as before.
+
+2. **Start the login on VM A:**
+
+   ```bash
+   sudo anyconnect-chain login
+   ```
+
+   It shows the login command for your computer and waits for its output.
+
+3. **On your computer, log in:**
 
    ```bash
    openconnect-sso --server vpn.example.com --authgroup GROUP --authenticate
@@ -119,18 +133,16 @@ Don't run the login yet; the cookie should be fresh. Step 4 tells you when.
    FINGERPRINT=…
    ```
 
-3. **Paste those three lines into VM A's prompt**, then press **Enter on an empty line**. The input is hidden, so you won't see it.
+4. **Paste those three lines into VM A's prompt** right away, then press **Enter on an empty line**. The input is hidden, so you won't see it.
 
-4. **Wait for the result.** Success looks like:
+5. **Wait for the result.** Success looks like:
 
    ```text
    PASS: AnyConnect carries 104 company networks; company DNS 10.x.x.x answered NOERROR for corp.example.com through the tunnel.
-   Setup complete. Chaining is OFF; Outline clients have no company access yet. Run 'sudo anyconnect-chain on'.
+   Logged in: VPN address 10.x.x.x. Chaining is OFF; run 'anyconnect-chain on'.
    ```
 
-   Setup tests the VPN **before** it touches Outline. If the test fails, Outline is left as it was.
-
-   During setup, Outline's container is recreated once with the same keys and settings. Connected clients may need to reconnect.
+   If the gateway rejects the cookie, only the login failed: log in on your computer again and rerun `sudo anyconnect-chain login`. Setup doesn't need repeating.
 
 ### Setup options you might need
 
@@ -139,8 +151,9 @@ Don't run the login yet; the cookie should be fresh. Step 4 tells you when.
 | `--domain corp.example.net` | Company services also live under a domain the VPN doesn't announce. Repeat for each. You can add more later (step 8). |
 | `--dns 9.9.9.9` | You want a public resolver other than `1.1.1.1` for everything that isn't a company name. |
 | `--useragent "AnyConnect Windows 5.1.2.42"` | The connection fails right after login because the gateway checks the client version. |
-| `--auth-file /root/auth.txt` | Pasting is awkward. Put the three lines in a file only root can read, then delete it after setup. |
 | `--container NAME` | Your Outline container isn't called `shadowbox`. |
+
+Pasting is awkward? `sudo anyconnect-chain login --auth-file /root/auth.txt` reads the three lines from a file only root can read. Delete the file afterwards.
 
 ---
 

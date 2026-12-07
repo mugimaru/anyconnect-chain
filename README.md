@@ -44,7 +44,7 @@ pipx runpip openconnect-sso install "setuptools<82"
 pipx ensurepath   # then open a new terminal
 ```
 
-Paste input is hidden. `--auth-file FILE` reads the lines from a root-only file instead. Pasting a single bare cookie also works after the first login; it reuses the stored gateway URL and certificate pin.
+Paste input is hidden. `login --auth-file FILE` reads the lines from a root-only file instead. Pasting a single bare cookie also works after the first login; it reuses the stored gateway URL and certificate pin.
 
 ## Quick start
 
@@ -54,12 +54,13 @@ Copy `anyconnect_chain.py` to A. Outline must already be installed there.
 
 ```bash
 sudo python3 anyconnect_chain.py setup --install-deps --server https://vpn.example.com --authgroup GROUP
+sudo anyconnect-chain login
 sudo anyconnect-chain on
 sudo anyconnect-chain test
 sudo anyconnect-chain status
 ```
 
-`setup` prints the command to run on your computer and asks for its output. It installs the command as `/usr/local/sbin/anyconnect-chain`, tests the tunnel **before** touching Outline, and leaves chaining **OFF** until you run `on`.
+`setup` installs the command as `/usr/local/sbin/anyconnect-chain` and leaves chaining **OFF**; with chaining off, Outline works as before. It doesn't log in. `login` prints the command to run on your computer, asks for its output, connects and tests. A rejected cookie only fails the login, so you log in again without repeating setup.
 
 Setup options:
 

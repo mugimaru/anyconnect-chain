@@ -270,6 +270,30 @@ class Session(unittest.TestCase):
         self.assertEqual(args.useragent, ac.USERAGENT)
         self.assertEqual(args.domain, [])
 
+    def test_setup_installs_without_a_login(self):
+        # A rejected cookie must not leave setup half-finished: login is its own step.
+        saved = []
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(ac, "STATE", Path(directory) / "state.json"), \
+             patch.object(ac, "ROOT", Path(directory) / "root"), \
+             patch.object(ac, "preflight", return_value=({"Id": "old"}, "198.18.254.2")), \
+             patch.object(ac, "read_session") as read_session, patch.object(ac, "ensure_tunnel") as ensure, \
+             patch.object(ac, "atomic"), patch.object(ac, "docker_exec", return_value=done("nameserver 1.1.1.1\n")), \
+             patch.object(ac, "save", side_effect=lambda c: saved.append(dict(c))), \
+             patch.object(ac, "run", return_value=done()), patch.object(ac, "managed_payload", return_value={}), \
+             patch.object(ac, "replace_container") as replace, patch("sys.stdout"):
+            ac.setup(ac.parser().parse_args(["setup", "--server", SERVER]))
+        read_session.assert_not_called()
+        ensure.assert_not_called()
+        replace.assert_called_once()
+        self.assertTrue(saved[-1]["ready"])
+        self.assertFalse(saved[-1]["enabled"])
+
+    def test_only_login_reads_an_auth_file(self):
+        self.assertEqual(ac.parser().parse_args(["login", "--auth-file", "a.txt"]).auth_file, "a.txt")
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            ac.parser().parse_args(["setup", "--server", SERVER, "--auth-file", "a.txt"])
+
     def test_end_session_sends_sigterm_to_openconnect_only(self):
         states = iter(["active", "active", "inactive"])
         calls = []

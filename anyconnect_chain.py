@@ -28,7 +28,7 @@ import threading
 import time
 import urllib.parse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ROOT = Path("/etc/anyconnect-chain")
 STATE = ROOT / "config.json"
 SESSION = ROOT / "session.json"
@@ -1573,7 +1573,8 @@ def setup(args):
     server = parse_server(args.server)
     domains = unique(clean_domain(name) for name in args.domain)
     original, probe_address = preflight(args)
-    session = read_session(args, server, None, args.authgroup)
+    # No login here: a cookie the gateway rejects must not leave a half-finished install. With
+    # chaining OFF the managed container behaves like the original, so nothing waits for the tunnel.
     cfg = {"version": VERSION, "container": args.container, "server": server, "authgroup": args.authgroup,
            "useragent": args.useragent, "probe": probe_address, "dns": args.dns, "domains": domains,
            "enabled": False, "ready": False}
@@ -1583,16 +1584,12 @@ def setup(args):
     atomic(BACKUP, json.dumps(original, indent=2) + "\n")
     atomic(RESOLV, docker_exec(cfg, ["cat", "/etc/resolv.conf"]).stdout)
     save(cfg)
-    atomic(SESSION, json.dumps(session) + "\n")
     try:
         atomic(BIN, Path(__file__).read_text(), 0o755)
         for name, text in unit_texts().items():
             atomic(UNITS / name, text, 0o644)
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "start", SLICE])
-        ensure_tunnel(cfg)
-        test_upstream(cfg)  # Fail before touching the original Outline container.
-        stop_tunnel(cfg)  # SIGHUP: the session stays valid for 'on'.
         replace_container(cfg, original, managed_payload(original, cfg["dns"]))
         cfg["ready"] = True
         save(cfg)
@@ -1602,8 +1599,9 @@ def setup(args):
         print("Setup did not finish. Private backups were preserved. Run 'python3 anyconnect_chain.py uninstall' "
               "to restore/clean up; if instructed, run recover first.", file=sys.stderr)
         raise
-    print("Setup complete. Chaining is OFF; Outline clients have no company access yet. "
-          "Run 'sudo anyconnect-chain on'.")
+    print("Setup complete. Chaining is OFF; Outline clients have no company access yet.\n"
+          "Next: 'sudo anyconnect-chain login' (it shows the command to run on your computer), "
+          "then 'sudo anyconnect-chain on'.")
 
 
 def toggle(cfg, enabled):
@@ -1863,7 +1861,7 @@ def parser():
     result.add_argument("--version", action="version", version=VERSION)
     sub = result.add_subparsers(dest="command", required=True)
     ipv4 = lambda s: str(ipaddress.IPv4Address(s))  # noqa: E731
-    install = sub.add_parser("setup", help="install, log in and test; leave chaining OFF")
+    install = sub.add_parser("setup", help="install and leave chaining OFF; log in afterwards with login")
     install.add_argument("--server", required=True, help="AnyConnect gateway, e.g. https://vpn.example.com/group")
     install.add_argument("--authgroup", help="login group to show in the login command, e.g. Employees")
     install.add_argument("--useragent", default=USERAGENT,
@@ -1877,8 +1875,7 @@ def parser():
     install.add_argument("--install-deps", action="store_true",
                          help="install missing dnsutils/iproute2/iptables/ipset/openconnect/dnsmasq-base packages")
     session = sub.add_parser("login", help="store a new AnyConnect session cookie from a browser login and test it")
-    for cmd in (install, session):
-        cmd.add_argument("--auth-file", help="read the 'openconnect --authenticate' output from a file "
+    session.add_argument("--auth-file", help="read the 'openconnect --authenticate' output from a file "
                                              "instead of a hidden prompt")
     domain = sub.add_parser("domain", help="send another company domain to company DNS, or stop")
     domain_actions = domain.add_subparsers(dest="action", required=True)
