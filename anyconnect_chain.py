@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Chain Outline (and Amnezia) clients through a Cisco AnyConnect VPN on a local Ubuntu Docker host.
+"""Give Outline (and Amnezia) clients a company's network through a Cisco AnyConnect VPN on VM A.
 
-Python 3.10+, standard library only, plus the openconnect client. Run --help before installation.
+Only the networks the gateway routes (its split-tunnel list) go through AnyConnect; everything else
+exits directly from A. Names under company domains resolve through company DNS.
+Python 3.10+, standard library only, plus openconnect, ipset and dnsmasq. Run --help before installation.
 openconnect connects with a session cookie from a SAML/SSO login made in a browser on another computer.
 """
 from __future__ import annotations
@@ -26,10 +28,14 @@ import threading
 import time
 import urllib.parse
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ROOT = Path("/etc/anyconnect-chain")
 STATE = ROOT / "config.json"
 SESSION = ROOT / "session.json"
+# What the gateway sent on the last connect: its routes, DNS servers and domains. Kept across
+# disconnects, so company destinations stay blocked rather than leaking while the tunnel is down.
+GATEWAY = ROOT / "gateway.json"
+DNS_CONF = ROOT / "dnsmasq.conf"
 BACKUP = ROOT / "original-container.json"
 RESOLV = ROOT / "original-resolv.conf"
 RUNTIME = Path("/run/anyconnect-chain")
@@ -41,20 +47,32 @@ OUTLINE_CHAIN = Path("/etc/outline-chain")
 SLICE = "anyconnectchain.slice"
 SERVICE = "anyconnect-chain.service"
 TUN_SERVICE = "anyconnect-chain-tunnel.service"
+DNS_SERVICE = "anyconnect-chain-dns.service"
+DNSMASQ = "/usr/sbin/dnsmasq"
+DNS_PORT = 20853
 LABEL = "io.anyconnect-chain.managed"
 TUN = "ocac0"
+# The gateway's split-tunnel networks; marking and guards match destinations in it.
+SET = "acchain"
 # Numbers differ from outline-chain's (table 20877, priorities 20876-20877, mark 0x4f430001).
 TABLE = 20879
 MARK = "0x41430001"
 MARK_RULE = 20878
 PROBE_RULE = 20879
-AMN_CHAINS = ("AC_AMN_ROUTE", "AC_AMN_POST")
+# openconnect-sso's user agent: connecting with the client that logged in is least surprising.
+USERAGENT = "AnyConnect Linux_64 4.7.00136"
+# Read by dnsmasq after it drops privileges, so they live outside the private ROOT.
+DNS_SERVERS = RUNTIME / "dns-servers"
+DNS_PID = RUNTIME / "dnsmasq.pid"
+AMN_CHAINS = (("mangle", "AC_AMN_ROUTE"), ("mangle", "AC_AMN_POST"), ("nat", "AC_AMN_DNS"), ("filter", "AC_DNS_IN"))
 # Rewritten by the vpnc script on every connect: they depend on the address and MTU the gateway assigns.
 LINK_CHAINS = (("nat", "AC_NAT"), ("mangle", "AC_MSS_OUT"), ("mangle", "AC_MSS_IN"))
 LINK_HOOKS = [("iptables", "nat", "POSTROUTING", "AC_NAT"),
               ("iptables", "mangle", "POSTROUTING", "AC_MSS_OUT"),
               ("iptables", "mangle", "PREROUTING", "AC_MSS_IN")]
-CHAINS = ("AC_ROUTE", "AC_POST", "AC_V6") + AMN_CHAINS + tuple(chain for _, chain in LINK_CHAINS)
+CHAINS = (("AC_ROUTE", "AC_POST", "AC_DNS", "AC_V6") + tuple(chain for _, chain in AMN_CHAINS) +
+          tuple(chain for _, chain in LINK_CHAINS))
+DOMAIN = re.compile(r"(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*")
 # Bridge-networked Amnezia containers forward client traffic, so it is selected by a dedicated subnet.
 # The name sorts before Amnezia's own networks: older Docker picks the default gateway by network name.
 AMN_NET = "aa-anyconnect-chain"
@@ -228,18 +246,20 @@ def read_hidden(prompt):
     return "".join(lines)
 
 
-def login_help(server):
-    target = shlex.quote(server)
+def login_help(server, authgroup=None):
+    parts = urllib.parse.urlsplit(server)
+    host = shlex.quote(parts.netloc + parts.path.rstrip("/"))
+    group = f" --authgroup {shlex.quote(authgroup)}" if authgroup else ""
     return (f"Log in to {server} in a browser on your own computer, then paste the result here:\n"
-            f"  openconnect --protocol=anyconnect --authenticate {target}\n"
-            f"  or: openconnect-sso --server {target} --authenticate\n")
+            f"  openconnect-sso --server {host}{group} --authenticate\n"
+            f"  or: openconnect --protocol=anyconnect{group} --authenticate {shlex.quote(server)}\n")
 
 
-def read_session(args, server, previous):
+def read_session(args, server, previous, authgroup=None):
     if args.auth_file:
         text = Path(args.auth_file).read_text()
     else:
-        print(login_help(server), file=sys.stderr, flush=True)
+        print(login_help(server, authgroup), file=sys.stderr, flush=True)
         text = read_hidden("Paste the lines it printed (hidden), then press Enter on an empty line:")
     session = parse_auth(text, server, previous)
     SECRETS.add(session["cookie"])
@@ -280,6 +300,164 @@ def tunnel_exec(cfg):
     os.dup2(read, 0)
     os.close(read)
     os.execvp(args[0], args)
+
+
+# --- Company networks and DNS --------------------------------------------------------------------
+
+def unique(items):
+    return list(dict.fromkeys(items))
+
+
+def clean_domain(value):
+    name = value.strip().lower().rstrip(".")
+    if not DOMAIN.fullmatch(name):
+        raise Error(f"Not a domain name: {value!r}.")
+    return name
+
+
+def split_networks(env, prefix):
+    """openconnect's CISCO_SPLIT_INC / CISCO_SPLIT_EXC variables as IPv4 networks."""
+    try:
+        count = min(int(env.get(prefix) or 0), 4096)
+    except ValueError:
+        count = 0
+    found = []
+    for index in range(count):
+        try:
+            net = ipaddress.IPv4Network(f"{env.get(f'{prefix}_{index}_ADDR', '')}/"
+                                        f"{env.get(f'{prefix}_{index}_MASKLEN', '')}", strict=False)
+        except ValueError:
+            continue
+        # The set type has no /0; two halves cover the same addresses.
+        found += [str(n) for n in (net.subnets(new_prefix=1) if net.prefixlen == 0 else [net])]
+    return found
+
+
+def gateway_from_env(env):
+    """What the gateway pushed: the networks it routes, its DNS servers, and its domains."""
+    networks = split_networks(env, "CISCO_SPLIT_INC")
+    full = not networks  # No split list: the gateway tunnels everything, like the Cisco client would.
+    # 0.0.0.0/32 is Cisco's marker for "local LAN access"; A's local networks are excluded anyway.
+    excluded = [n for n in split_networks(env, "CISCO_SPLIT_EXC") if not n.startswith("0.0.0.0/")]
+    dns = []
+    for word in env.get("INTERNAL_IP4_DNS", "").split():
+        try:
+            dns.append(str(ipaddress.IPv4Address(word)))
+        except ValueError:
+            pass
+    domains = []
+    for word in re.split(r"[\s,]+", env.get("CISCO_DEF_DOMAIN", "") + " " + env.get("CISCO_SPLIT_DNS", "")):
+        try:
+            domains.append(clean_domain(word))
+        except Error:
+            pass
+    return {"networks": unique(["0.0.0.0/1", "128.0.0.0/1"] if full else networks), "full": full,
+            "excluded": unique(excluded), "dns": unique(dns)[:8], "domains": unique(domains),
+            "updated": int(time.time())}
+
+
+def read_gateway():
+    try:
+        return json.loads(GATEWAY.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def local_networks():
+    """A's directly connected networks (LAN, Docker bridges): they keep their normal route."""
+    rows = json.loads(run(["ip", "-j", "-4", "route", "show", "table", "main", "scope", "link"],
+                          check=False).stdout or "[]")
+    found = []
+    for row in rows:
+        if row.get("dev") == TUN or row.get("dst", "default") == "default":
+            continue
+        try:
+            found.append(str(ipaddress.IPv4Network(row["dst"], strict=False)))
+        except ValueError:
+            pass
+    return found
+
+
+def set_members(gw):
+    """(included, excluded) networks of the company set."""
+    if not gw:
+        return [], []
+    excluded = unique(gw["excluded"] + local_networks())
+    included = [n for n in unique(gw["networks"] + [address + "/32" for address in gw["dns"]]) if n not in excluded]
+    return included, excluded
+
+
+def fill_set(gw):
+    """Replace the company set's contents in one swap; packets never see a partial set."""
+    temp = SET + "-new"
+    included, excluded = set_members(gw)
+    lines = [f"create {name} hash:net family inet -exist" for name in (SET, temp)] + [f"flush {temp}"]
+    lines += [f"add {temp} {net}" for net in included]
+    # hash:net matches the most specific prefix, so an excluded subnet of a company network wins.
+    lines += [f"add {temp} {net} nomatch" for net in excluded]
+    lines += [f"swap {temp} {SET}", f"destroy {temp}"]
+    run(["ipset", "restore"], input="\n".join(lines + [""]))
+
+
+def in_company(gw, address):
+    """Whether packets to this address go through AnyConnect (the same rule as the set)."""
+    ip = ipaddress.IPv4Address(address)
+    included, excluded = set_members(gw)
+    longest = lambda nets: max((n.prefixlen for n in map(ipaddress.IPv4Network, nets) if ip in n), default=-1)  # noqa: E731
+    return longest(included) > longest(excluded)
+
+
+def company_domains(cfg, gw):
+    return unique(((gw or {}).get("domains") or []) + (cfg.get("domains") or []))
+
+
+def dns_servers_text(cfg, gw):
+    """Company domains for dnsmasq: asked of company DNS from the probe address, which routes
+    only through the tunnel (see tun_up). Without known servers they are answered locally, never publicly."""
+    domains = company_domains(cfg, gw)
+    if not domains:
+        return "# No company domains.\n"
+    path = "/" + "/".join(domains) + "/"
+    servers = (gw or {}).get("dns") or []
+    if not servers:
+        return f"server={path}\n"
+    return "".join(f"server={path}{address}@{cfg['probe']}\n" for address in servers)
+
+
+def runtime_dir():
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    RUNTIME.chmod(0o755)  # The services' umask would leave it private.
+
+
+def write_dns_servers(cfg, gw):
+    runtime_dir()
+    atomic(DNS_SERVERS, dns_servers_text(cfg, gw), 0o644)
+
+
+def dns_conf(cfg):
+    listen = ["127.0.0.1"]
+    if (cfg.get("amnezia") or {}).get("gateway"):
+        listen.append(cfg["amnezia"]["gateway"])
+    lines = ["# Written by anyconnect-chain.", f"port={DNS_PORT}"] + [f"listen-address={a}" for a in listen]
+    # bind-dynamic: the Amnezia bridge address may appear after dnsmasq starts.
+    lines += ["bind-dynamic", "no-resolv", "no-hosts", f"pid-file={DNS_PID}", "user=nobody", "group=nogroup",
+              "cache-size=1000", f"server={cfg['dns']}", f"servers-file={DNS_SERVERS}"]
+    return "\n".join(lines + [""])
+
+
+def dns_up(cfg):
+    """Start (or refresh) dnsmasq for clients: company domains to company DNS, the rest to cfg['dns']."""
+    conf = dns_conf(cfg)
+    changed = not DNS_CONF.exists() or DNS_CONF.read_text() != conf
+    if changed:
+        atomic(DNS_CONF, conf)
+    write_dns_servers(cfg, read_gateway())
+    # SIGHUP re-reads the servers file; a new configuration needs a restart.
+    run(["systemctl", "restart" if changed else "reload-or-restart", DNS_SERVICE], timeout=30)
+
+
+def dns_down():
+    run(["systemctl", "stop", DNS_SERVICE], check=False, timeout=30)
 
 
 # --- Tunnel link (vpnc script) -------------------------------------------------------------------
@@ -334,14 +512,22 @@ def link_up(cfg, env):
     run(["sysctl", "-q", "-w", f"net.ipv6.conf.{TUN}.disable_ipv6=1"], check=False)
     run(["ip", "link", "set", "dev", TUN, "mtu", str(mtu), "up"])
     run(["ip", "-4", "address", "flush", "dev", TUN])
-    # The assigned address stays primary: Docker's MASQUERADE for Amnezia picks the first one.
+    # The only address, so Docker's MASQUERADE for Amnezia picks it.
     run(["ip", "address", "add", address + "/32", "dev", TUN])
-    run(["ip", "address", "add", cfg["probe"] + "/32", "dev", TUN])
+    # The gateway's split list can change between sessions; it is kept for the next disconnect,
+    # so its networks stay blocked rather than leaking while the tunnel is down.
+    gw = gateway_from_env(env)
+    atomic(GATEWAY, json.dumps(gw, indent=2) + "\n")
+    fill_set(gw)
     link = {"address": address, "mtu": mtu, "gateway": env.get("VPNGATEWAY"), "since": int(time.time())}
     link_chains(link)  # NAT before the route, so nothing leaves with A's own address.
     run(["ip", "route", "replace", "default", "dev", TUN, "metric", "10", "table", str(TABLE)])
     atomic(LINK, json.dumps(link) + "\n", 0o644)
-    print(f"Connected: VPN address {address}, MTU {mtu}.", flush=True)
+    # The gateway may have sent other DNS servers or domains this time.
+    write_dns_servers(cfg, gw)
+    run(["systemctl", "try-reload-or-restart", DNS_SERVICE], check=False, timeout=30)
+    print(f"Connected: VPN address {address}, MTU {mtu}; {len(gw['networks'])} company networks, "
+          f"{len(gw['dns'])} DNS servers.", flush=True)
 
 
 def link_down():
@@ -382,9 +568,15 @@ def session_rejected():
 
 def tun_up(cfg):
     """Fail-closed routing for the tunnel. openconnect creates the device; the vpnc script configures it."""
-    RUNTIME.mkdir(mode=0o755, parents=True, exist_ok=True)
+    runtime_dir()
+    # From the last session's list, so company networks are blocked until the tunnel is back.
+    fill_set(read_gateway())
     run(["ip", "route", "replace", "unreachable", "default", "metric", "32760", "table", str(TABLE)])
     ensure_ip_rule(cfg, "probe")
+    # The probe address routes only through the tunnel. It lives on lo, not ocac0, so it outlasts
+    # disconnects: dnsmasq drops a company server it cannot bind and would then send that domain to
+    # the public resolver; with the address kept, sends fail as unreachable instead.
+    run(["ip", "address", "replace", cfg["probe"] + "/32", "dev", "lo"])
     for table, chain in LINK_CHAINS:
         # Create only: emptying a live chain would drop the connected link's NAT.
         if run(["iptables", "-w", "5", "-t", table, "-S", chain], check=False).returncode:
@@ -454,6 +646,8 @@ def keep_tunnel(last):
 def stop_tunnel(cfg):
     # The unit's KillSignal is SIGHUP: openconnect disconnects without logging the session off.
     run(["systemctl", "stop", TUN_SERVICE], check=False, timeout=40)
+    # Address before rule: the probe address never exists without its route into the tunnel.
+    run(["ip", "address", "del", cfg["probe"] + "/32", "dev", "lo"], check=False)
     remove_ip_rule(cfg, "probe")
     for tool, table, hook, chain in LINK_HOOKS:
         unhook(tool, table, hook, chain)
@@ -612,16 +806,29 @@ def require_managed(cfg):
 
 # --- Client routing ------------------------------------------------------------------------------
 
+COMPANY = ["-m", "set", "--match-set", SET, "dst"]
+PUBLIC = ["-m", "set", "!", "--match-set", SET, "dst"]
+
+
 def table_rules(cfg):
-    common = ["-m", "cgroup", "--path", SLICE, "-m", "conntrack", "--ctdir", "ORIGINAL",
-              "-m", "addrtype", "!", "--dst-type", "LOCAL"]
-    return [
+    group = ["-m", "cgroup", "--path", SLICE]
+    common = group + ["-m", "conntrack", "--ctdir", "ORIGINAL", "-m", "addrtype", "!", "--dst-type", "LOCAL"] + COMPANY
+    rules = [
+        # Only company destinations are marked into the tunnel; everything else leaves A directly.
         ("iptables", "mangle", "AC_ROUTE", common + ["-j", "MARK", "--set-mark", MARK]),
         # This must be POSTROUTING, not filter/OUTPUT: OUTPUT may see the old oif.
         # Match the group again, so another rule clearing the mark cannot bypass the guard.
         ("iptables", "mangle", "AC_POST", common + ["!", "-o", TUN, "-j", "DROP"]),
-        ("ip6tables", "filter", "AC_V6", common + ["-j", "REJECT"]),
     ]
+    for proto in ("udp", "tcp"):
+        dns = group + ["-p", proto, "--dport", "53"]
+        # Clients' lookups go to the local dnsmasq, which sends company domains to company DNS.
+        # Lookups addressed to a company server already go through the tunnel unchanged.
+        rules.append(("iptables", "nat", "AC_DNS", dns + PUBLIC + ["-j", "REDIRECT", "--to-ports", str(DNS_PORT)]))
+        # Company names would not resolve over IPv6 DNS; clients retry over IPv4.
+        reject = ["--reject-with", "tcp-reset"] if proto == "tcp" else []
+        rules.append(("ip6tables", "filter", "AC_V6", dns + ["-j", "REJECT"] + reject))
+    return rules
 
 
 def amnezia_rules(cfg):
@@ -633,26 +840,46 @@ def amnezia_rules(cfg):
     # Container-to-container and Docker DNS traffic stays on its bridges.
     bridges = sorted({subnet, *(net for item in section["containers"].values() for net in item["exclude"])})
     common = ["-s", subnet, "-m", "conntrack", "--ctdir", "ORIGINAL", "-m", "addrtype", "!", "--dst-type", "LOCAL"]
-    rules = [("iptables", "mangle", chain, ["-d", net, "-j", "RETURN"]) for chain in AMN_CHAINS for net in bridges]
+    rules = [("iptables", table, chain, ["-d", net, "-j", "RETURN"])
+             for table, chain in AMN_CHAINS if chain != "AC_DNS_IN" for net in bridges]
     # Replies to clients' inbound VPN connections are REPLY direction and keep their normal route.
-    rules.append(("iptables", "mangle", "AC_AMN_ROUTE", ["-i", AMN_BRIDGE] + common + ["-j", "MARK", "--set-mark", MARK]))
+    rules.append(("iptables", "mangle", "AC_AMN_ROUTE",
+                  ["-i", AMN_BRIDGE] + common + COMPANY + ["-j", "MARK", "--set-mark", MARK]))
     # mangle/POSTROUTING runs before Docker's SNAT, so the container source is still visible here.
-    rules.append(("iptables", "mangle", "AC_AMN_POST", common + ["!", "-o", TUN, "-j", "DROP"]))
+    rules.append(("iptables", "mangle", "AC_AMN_POST", common + COMPANY + ["!", "-o", TUN, "-j", "DROP"]))
+    for proto in ("udp", "tcp"):
+        rules.append(("iptables", "nat", "AC_AMN_DNS",
+                      ["-i", AMN_BRIDGE] + common + ["-p", proto, "--dport", "53"] + PUBLIC +
+                      ["-j", "DNAT", "--to-destination", f"{section['gateway']}:{DNS_PORT}"]))
+        # Hosts with a default-deny INPUT policy would drop the redirected lookups.
+        rules.append(("iptables", "filter", "AC_DNS_IN",
+                      ["-i", AMN_BRIDGE, "-s", subnet, "-d", section["gateway"], "-p", proto,
+                       "--dport", str(DNS_PORT), "-j", "ACCEPT"]))
     return rules
 
 
 def amnezia_chains(cfg):
-    # One iptables-restore transaction replaces both chains, so a refresh never opens a gap.
-    lines = ["*mangle"] + [f":{chain} - [0:0]" for chain in AMN_CHAINS]
-    lines += [" ".join(["-A", chain] + rule) for _, _, chain, rule in amnezia_rules(cfg)]
-    run(["iptables-restore", "-w", "5", "--noflush"], input="\n".join(lines + ["COMMIT", ""]))
+    # One iptables-restore input replaces each table's chains, so a refresh never opens a gap.
+    rules = amnezia_rules(cfg)
+    lines = []
+    for table in ("mangle", "nat", "filter"):
+        lines.append("*" + table)
+        lines += [f":{chain} - [0:0]" for owner, chain in AMN_CHAINS if owner == table]
+        lines += [" ".join(["-A", chain] + rule) for _, owner, chain, rule in rules if owner == table]
+        lines.append("COMMIT")
+    run(["iptables-restore", "-w", "5", "--noflush"], input="\n".join(lines + [""]))
 
 
 HOOKS = [("iptables", "mangle", "OUTPUT", "AC_ROUTE"),
          ("iptables", "mangle", "POSTROUTING", "AC_POST"),
          ("ip6tables", "filter", "OUTPUT", "AC_V6"),
          ("iptables", "mangle", "PREROUTING", "AC_AMN_ROUTE"),
-         ("iptables", "mangle", "POSTROUTING", "AC_AMN_POST")]
+         ("iptables", "mangle", "POSTROUTING", "AC_AMN_POST"),
+         ("iptables", "filter", "INPUT", "AC_DNS_IN"),
+         ("iptables", "nat", "OUTPUT", "AC_DNS"),
+         ("iptables", "nat", "PREROUTING", "AC_AMN_DNS")]
+# Guards first, then DNS redirection, then the marks that send traffic into the tunnel.
+ATTACH_ORDER = (1, 2, 4, 5, 6, 7, 3, 0)
 
 
 def ensure_rule(tool, table, chain, rule, *, insert=False):
@@ -700,18 +927,20 @@ def attach(cfg, *, connected=True):
     if not Path("/sys/fs/cgroup", SLICE).is_dir():
         raise Error("The stable Outline cgroup is missing.")
     ensure_ip_rule(cfg, "mark")
-    route = run(["ip", "-4", "route", "get", "1.1.1.1", "mark", MARK], check=False)
+    route = run(["ip", "-4", "route", "get", "192.0.2.1", "mark", MARK], check=False)
     via_tunnel = route.returncode == 0 and "dev " + TUN in route.stdout
     blocked = route.returncode != 0 and "unreachable" in (route.stderr + route.stdout).lower()
     if not (via_tunnel or (blocked and not connected)):
         raise Error("Marked packets do not select the tunnel. No client routing activated.")
+    # The rules match the company set; it must exist before them (tun_up normally fills it).
+    run(["ipset", "create", SET, "hash:net", "family", "inet", "-exist"])
     for tool, table, chain, rule in table_rules(cfg):
         if run([tool, "-w", "5", "-t", table, "-S", chain], check=False).returncode:
             run([tool, "-w", "5", "-t", table, "-N", chain])
         ensure_rule(tool, table, chain, rule)
     amnezia_chains(cfg)
-    # Install guards first; then redirect new outbound packets.
-    for tool, table, hook, chain in [HOOKS[1], HOOKS[2], HOOKS[4], HOOKS[3], HOOKS[0]]:
+    for index in ATTACH_ORDER:
+        tool, table, hook, chain = HOOKS[index]
         ensure_rule(tool, table, hook, ["-j", chain], insert=True)
 
 
@@ -728,77 +957,112 @@ def set_dns(cfg, enabled):
 
 # --- Tests ---------------------------------------------------------------------------------------
 
-def trace_ip(body):
-    match = re.search(r"^ip=(\S+)\s*$", body, re.M)
-    if not match:
-        raise Error("The HTTPS trace did not return an IP address.")
-    try:
-        return str(ipaddress.IPv4Address(match.group(1)))
-    except ValueError:
-        raise Error("The trace did not return an IPv4 address.") from None
+# The gateway filters internet traffic, so nothing public can show the tunnel works. Company DNS
+# can: it is reachable only through the tunnel. An answer is a view: [status, [[mname, rname], ...]].
+PUBLIC_NAME = "example.com"
 
 
-def trace_curl(*extra):
-    return ["curl", "--noproxy", "*", "-4", "--silent", "--show-error", "--fail", *extra,
-            "--connect-timeout", "8", "--max-time", "20", "--resolve", "one.one.one.one:443:1.1.1.1",
-            "https://one.one.one.one/cdn-cgi/trace"]
+def dig(server, name, rtype, *extra):
+    return ["dig", "-4", *extra, "@" + server, name, rtype, "+notcp", "+ignore", "+noauthority",
+            "+noadditional", "+time=4", "+tries=1"]
 
 
-def dig_query(cfg, *extra):
-    return ["dig", "-4", *extra, "@" + cfg["dns"], "example.com", "A", "+notcp", "+ignore", "+time=4", "+tries=1"]
+def soa_view(answer):
+    """The SOA view of a dig reply, or None when no server answered."""
+    status = re.search(r"status: ([A-Z]+)", answer)
+    if not status:
+        return None
+    soa = {(m.lower().rstrip("."), r.lower().rstrip(".")) for m, r in re.findall(r"\sIN\s+SOA\s+(\S+)\s+(\S+)", answer)}
+    return [status.group(1), [list(item) for item in sorted(soa)]]
 
 
-def dns_ok(answer):
-    return "status: NOERROR" in answer and "(UDP)" in answer and bool(re.search(r"ANSWER: [1-9]", answer))
+def resolved(answer):
+    """True when a dig A query got addresses; otherwise what went wrong."""
+    status = re.search(r"status: ([A-Z]+)", answer)
+    if status and status.group(1) == "NOERROR" and re.search(r"ANSWER: [1-9]", answer):
+        return True
+    return status.group(1) if status else "no reply"
 
 
-def probe(cfg, *, container=False):
-    if container:
-        js = '''const https=require("https");
-const req=https.get({hostname:"one.one.one.one",path:"/cdn-cgi/trace",family:4,
-lookup:(h,o,cb)=>cb(null,"1.1.1.1",4)},r=>{r.pipe(process.stdout);
-r.on("end",()=>{clearTimeout(timer);if(r.statusCode!==200)process.exitCode=1;});});
-const timer=setTimeout(()=>{req.destroy(new Error("request timeout"));},20000);
-req.on("error",e=>{clearTimeout(timer);console.error(e.message);process.exitCode=1;});'''
-        body = docker_exec(cfg, ["node", "-e", js], timeout=30).stdout
-    else:
-        body = run(trace_curl("--interface", cfg["probe"]), timeout=25).stdout
-    actual = trace_ip(body)
-    expected = cfg.get("expected_exit")
-    if expected and actual != expected:
-        raise Error(f"Exit IP is {actual}, expected {expected}.")
-    return actual
+def answered(view):
+    return isinstance(view, list) and view[0] in ("NOERROR", "NXDOMAIN")
+
+
+def ask(args):
+    return run(args, check=False, timeout=12).stdout
 
 
 def test_upstream(cfg):
-    address = probe(cfg)
-    answer = run(dig_query(cfg, "-b", cfg["probe"]), timeout=10).stdout
-    if not dns_ok(answer):
-        raise Error(f"UDP DNS to {cfg['dns']} through AnyConnect failed. If the gateway only allows its own "
-                    "resolvers, uninstall and run setup again with --dns.")
-    print(f"PASS: AnyConnect HTTPS exit {address}; UDP DNS answered.", flush=True)
-    return address
+    """Ask company DNS through the tunnel. Returns what later checks compare against."""
+    gw = read_gateway()
+    if not gw:
+        raise Error("The gateway's networks are unknown. Reconnect: 'anyconnect-chain login'.")
+    domain = (company_domains(cfg, gw) or ["."])[0]
+    ref = {"gw": gw, "server": None, "domain": domain, "view": None, "compare": False,
+           "intercepted": not in_company(gw, cfg["dns"])}
+    scope = "all traffic (no split list)" if gw.get("full") else f"{len(gw['networks'])} company networks"
+    for server in gw["dns"]:
+        view = soa_view(ask(dig(server, domain, "SOA", "-b", cfg["probe"])))
+        if view:
+            # Without a company domain there is no name to compare clients' answers on.
+            ref.update(server=server, view=view, compare=domain != ".")
+            print(f"PASS: AnyConnect carries {scope}; company DNS {server} answered {view[0]} "
+                  f"for {domain} through the tunnel.", flush=True)
+            return ref
+    if gw["dns"]:
+        raise Error(f"Company DNS ({', '.join(gw['dns'])}) did not answer through the tunnel. "
+                    f"See: journalctl -u {TUN_SERVICE} -n 50")
+    print(f"PASS: AnyConnect carries {scope}. The gateway sent no DNS servers, so traffic through "
+          "the tunnel could not be tested.", flush=True)
+    return ref
 
 
-def test_container(cfg, upstream):
+def check_views(who, cfg, ref, direct, public, other):
+    if ref["compare"]:
+        if not answered(direct):
+            raise Error(f"{who} cannot reach company DNS {ref['server']} through AnyConnect ({direct}).")
+        if ref["intercepted"] and public != direct:
+            raise Error(f"{who}: {ref['domain']} asked of {cfg['dns']} did not get company DNS's answer "
+                        f"({public}, expected {direct}). See: journalctl -u {DNS_SERVICE}")
+    if other is not True:
+        raise Error(f"{who} cannot resolve public names through {cfg['dns']} ({other}).")
+    reach = "reaches company DNS through AnyConnect; " if ref["compare"] else ""
+    split = "company names get company answers; " if ref["compare"] and ref["intercepted"] else ""
+    print(f"PASS: {who} {reach}{split}public names resolve.", flush=True)
+
+
+def test_resolver(cfg, ref):
+    """dnsmasq on A, as clients reach it after redirection."""
+    local = ("-p", str(DNS_PORT))
+    view = soa_view(ask(dig("127.0.0.1", ref["domain"], "SOA", *local))) if ref["compare"] else None
+    check_views("Local DNS", cfg, ref, ref["view"], view, resolved(ask(dig("127.0.0.1", PUBLIC_NAME, "A", *local))))
+
+
+OUTLINE_DNS_JS = '''const {Resolver}=require("dns").promises;
+const [company,open,domain,other]=ARGS;
+const ask=async(server,type,name)=>{if(!server||!name)return null;
+const r=new Resolver({timeout:4000,tries:1});r.setServers([server]);
+try{const a=await r.resolve(name,type);if(type!=="SOA")return a.length>0||"NOERROR";
+return["NOERROR",[[a.nsname,a.hostmaster].map(s=>s.toLowerCase().replace(/\\.$/,""))]];}
+catch(e){return e.code==="ENOTFOUND"?(type==="SOA"?["NXDOMAIN",[]]:"NXDOMAIN"):
+e.code==="ENODATA"?(type==="SOA"?["NOERROR",[]]:"NOERROR"):(e.code||String(e));}};
+Promise.all([ask(company,"SOA",domain),ask(open,"SOA",domain),ask(open,"A",other)])
+.then(v=>console.log(JSON.stringify(v)));'''
+
+
+def test_container(cfg, ref):
+    """Lookups from inside Outline's cgroup: company DNS directly, then the same name and a public
+    one through the resolver clients use (redirected to dnsmasq)."""
     require_managed(cfg)
-    actual = probe(cfg, container=True)
-    if actual != upstream:
-        raise Error(f"Outline exits via {actual}, but the tested tunnel exits via {upstream}.")
-    # A real UDP DNS exchange originating inside the selected cgroup.
-    dns = str(ipaddress.IPv4Address(cfg["dns"]))
-    js = '''const dgram=require("dgram"),s=dgram.createSocket("udp4");
-const q=Buffer.from("414301000001000000000000076578616d706c6503636f6d0000010001","hex");
-const timer=setTimeout(()=>{console.error("UDP DNS timeout");s.close();process.exitCode=1;},5000);
-s.on("error",e=>{clearTimeout(timer);console.error(e.message);s.close();process.exitCode=1;});
-s.on("message",(m,r)=>{if(r.address!=="DNS"||r.port!==53||m.length<12||m.readUInt16BE(0)!==0x4143)return;
-clearTimeout(timer);s.close();if(!(m[2]&128)||(m[3]&15)!==0||m.readUInt16BE(6)===0){process.exitCode=1;}
-else console.log("UDP_DNS_OK");});s.send(q,53,"DNS");'''.replace("DNS", dns)
-    answer = docker_exec(cfg, ["node", "-e", js], timeout=10).stdout
-    if "UDP_DNS_OK" not in answer:
-        raise Error("Outline container UDP DNS failed.")
-    print(f"PASS: Outline container HTTPS exit {actual}; container UDP DNS answered.", flush=True)
-    return actual
+    if ref["intercepted"]:
+        test_resolver(cfg, ref)
+    args = [ref["server"] or "", cfg["dns"], ref["domain"] if ref["compare"] else "", PUBLIC_NAME]
+    out = docker_exec(cfg, ["node", "-e", OUTLINE_DNS_JS.replace("ARGS", json.dumps(args))], timeout=30).stdout
+    try:
+        direct, public, other = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Error("The Outline container's DNS test printed no result.") from None
+    check_views("Outline", cfg, ref, direct, public, other)
 
 
 # --- Amnezia containers --------------------------------------------------------------------------
@@ -909,23 +1173,23 @@ def check_gateway(cfg, name, item):
         raise Error(f"{name}'s default route does not use {AMN_NET}; refusing to run it unprotected.")
 
 
-def test_amnezia(cfg, name, upstream):
+def test_amnezia(cfg, name, ref):
     item = inspect(name)
     if not amnezia_managed(item) or not item["State"]["Running"]:
         raise Error(f"{name} is not running with managed settings; run 'anyconnect-chain amnezia add {name}'.")
     check_gateway(cfg, name, item)
-    # Host curl/dig inside the container's network namespace take the same forwarded path as its clients.
-    actual = trace_ip(run(netns(item) + trace_curl(), timeout=25).stdout)
-    if actual != upstream:
-        raise Error(f"{name} exits via {actual}, but the tested tunnel exits via {upstream}.")
-    if not dns_ok(run(netns(item) + dig_query(cfg), timeout=10).stdout):
-        raise Error(f"{name} UDP DNS failed.")
-    print(f"PASS: {name} HTTPS exit {actual}; UDP DNS answered.", flush=True)
+    # Host dig inside the container's network namespace takes the same forwarded path as its clients.
+    ns = netns(item)
+    direct = public = None
+    if ref["compare"]:
+        direct = soa_view(ask(ns + dig(ref["server"], ref["domain"], "SOA")))
+        public = soa_view(ask(ns + dig(cfg["dns"], ref["domain"], "SOA")))
+    check_views(name, cfg, ref, direct, public, resolved(ask(ns + dig(cfg["dns"], PUBLIC_NAME, "A"))))
 
 
-def test_amnezia_all(cfg, upstream):
+def test_amnezia_all(cfg, ref):
     for name in amnezia_names(cfg):
-        test_amnezia(cfg, name, upstream)
+        test_amnezia(cfg, name, ref)
 
 
 def supervise_amnezia(cfg, seen):
@@ -1021,8 +1285,9 @@ def amnezia_add(cfg, args):
     save(cfg)
     try:
         if cfg["enabled"]:
-            # Guard the new container's bridges before it restarts.
+            # Guard the new container's bridges before it restarts; dnsmasq listens on the bridge.
             attach(cfg, connected=False)
+            dns_up(cfg)
         ready = lambda new_id: check_gateway(cfg, name, inspect(new_id)) or True  # noqa: E731
         replace_container(cfg, original, amnezia_payload(original, cfg["dns"]), name=name, kind="amnezia-add",
                           networks=extra_networks(original, ()), ready=ready, snapshot=True)
@@ -1035,7 +1300,7 @@ def amnezia_add(cfg, args):
     section["containers"][name]["ready"] = True
     save(cfg)
     if not cfg["enabled"]:
-        print(f"{name} is managed. Chaining is OFF; its clients exit directly through A until 'anyconnect-chain on'.")
+        print(f"{name} is managed. Chaining is OFF; its clients have no company access until 'anyconnect-chain on'.")
         return
     try:
         wait_connected()
@@ -1044,7 +1309,7 @@ def amnezia_add(cfg, args):
         print(f"{name} is managed, but its test failed. Check 'anyconnect-chain status'; "
               f"'anyconnect-chain amnezia remove {name}' restores it.", file=sys.stderr)
         raise
-    print(f"ON: {name} clients now exit through AnyConnect. Reconnect existing clients.")
+    print(f"ON: {name} clients now reach company networks through AnyConnect. Reconnect existing clients.")
 
 
 def restore_amnezia(cfg, name):
@@ -1082,7 +1347,7 @@ def amnezia_remove(cfg, args):
     restore_amnezia(cfg, args.name)
     if cfg["enabled"]:
         amnezia_chains(cfg)
-    print(f"{args.name} restored to its original Docker settings; its clients exit directly through A.")
+    print(f"{args.name} restored to its original Docker settings; its clients have no company access.")
 
 
 # --- Commands ------------------------------------------------------------------------------------
@@ -1091,10 +1356,10 @@ def test_command(cfg):
     temporary = not cfg["enabled"]
     try:
         ensure_tunnel(cfg)
-        upstream = test_upstream(cfg)
+        ref = test_upstream(cfg)
         if cfg["enabled"]:
-            test_container(cfg, upstream)
-            test_amnezia_all(cfg, upstream)
+            test_container(cfg, ref)
+            test_amnezia_all(cfg, ref)
         else:
             print("Chaining is OFF. Only the AnyConnect tunnel was tested.")
         print("Also verify a real client connected to A; this test does not perform its inbound SS handshake.")
@@ -1122,6 +1387,19 @@ RestartSec=5
 # openconnect exits 2 when the gateway rejects the cookie: wait for 'anyconnect-chain login'.
 RestartPreventExitStatus=2
 UMask=0077
+''',
+        DNS_SERVICE: f'''[Unit]
+Description=AnyConnect chain DNS: company domains to company DNS (dnsmasq)
+Wants=network-online.target
+After=network-online.target
+[Service]
+# dnsmasq forks once its sockets are bound, so clients' first lookups find it listening.
+Type=forking
+PIDFile={DNS_PID}
+ExecStart={DNSMASQ} --conf-file={DNS_CONF}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
 ''',
         SERVICE: f'''[Unit]
 Description=AnyConnect chain controller
@@ -1155,14 +1433,16 @@ def notify_ready():
 
 
 def protect(cfg):
-    """Apply the selected mode. ON never waits for the tunnel: without it, clients get no route."""
+    """Apply the selected mode. ON never waits for the tunnel: without it, company networks are blocked."""
     if cfg["enabled"]:
         if not start_tunnel(cfg):
-            print("WARNING: no AnyConnect session; clients have no internet until 'anyconnect-chain login'.",
+            print("WARNING: no AnyConnect session; clients have no company access until 'anyconnect-chain login'.",
                   file=sys.stderr, flush=True)
+        dns_up(cfg)
         attach(cfg, connected=False)
     else:
         detach(cfg)
+        dns_down()
         stop_tunnel(cfg)
 
 
@@ -1203,6 +1483,7 @@ def serve():
             except Error:
                 pass
         detach(cfg)
+        dns_down()
         stop_tunnel(cfg)
 
 
@@ -1231,14 +1512,19 @@ def preflight(args):
         raise Error("Installation files already exist without active state; inspect/recover the earlier installation first.")
     if not shutil.which("docker"):
         raise Error("Install Outline/Docker first; this script does not install Outline.")
-    packages = {"curl": "curl", "dig": "dnsutils", "ip": "iproute2", "iptables": "iptables",
-                "ip6tables": "iptables", "openconnect": "openconnect"}
+    # dnsmasq-base is the binary without Ubuntu's system-wide DNS service.
+    packages = {"dig": "dnsutils", "ip": "iproute2", "iptables": "iptables", "ip6tables": "iptables",
+                "ipset": "ipset", "openconnect": "openconnect", DNSMASQ: "dnsmasq-base"}
     missing = sorted({package for binary, package in packages.items() if not shutil.which(binary)})
     if missing:
         if not args.install_deps:
             raise Error("Missing packages: " + ", ".join(missing) + ". Re-run setup with --install-deps.")
         run(["apt-get", "update"], timeout=300)
         run(["apt-get", "install", "-y"] + missing, timeout=300)
+    if run(["ipset", "list", "-n", SET], check=False).returncode == 0:
+        raise Error(f"An ipset named {SET} already exists. Clean up the previous setup first.")
+    if any(f":{DNS_PORT} " in line for line in run(["ss", "-Hlnu"], check=False).stdout.splitlines()):
+        raise Error(f"UDP port {DNS_PORT} is in use; the tool's DNS forwarder needs it.")
     info = api("GET", "/info")
     if info.get("CgroupDriver") != "systemd" or str(info.get("CgroupVersion")) != "2":
         raise Error("Docker must use the systemd cgroup driver with cgroup v2.")
@@ -1285,11 +1571,12 @@ def setup(args):
         raise Error("Already installed. Use status, login, on, off, or uninstall; setup will not overwrite backups.")
     validate_name(args.container, "container")
     server = parse_server(args.server)
+    domains = unique(clean_domain(name) for name in args.domain)
     original, probe_address = preflight(args)
-    session = read_session(args, server, None)
-    cfg = {"version": VERSION, "container": args.container, "server": server, "useragent": args.useragent,
-           "probe": probe_address, "dns": args.dns, "enabled": False,
-           "expected_exit": args.expected_exit_ip, "ready": False}
+    session = read_session(args, server, None, args.authgroup)
+    cfg = {"version": VERSION, "container": args.container, "server": server, "authgroup": args.authgroup,
+           "useragent": args.useragent, "probe": probe_address, "dns": args.dns, "domains": domains,
+           "enabled": False, "ready": False}
     print("Setup will briefly recreate only Outline, preserve its bind-mounted state, and disable its Watchtower updates.", flush=True)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     ROOT.chmod(0o700)
@@ -1315,7 +1602,8 @@ def setup(args):
         print("Setup did not finish. Private backups were preserved. Run 'python3 anyconnect_chain.py uninstall' "
               "to restore/clean up; if instructed, run recover first.", file=sys.stderr)
         raise
-    print("Setup complete. Chaining is OFF; Outline still exits directly through A. Run 'sudo anyconnect-chain on'.")
+    print("Setup complete. Chaining is OFF; Outline clients have no company access yet. "
+          "Run 'sudo anyconnect-chain on'.")
 
 
 def toggle(cfg, enabled):
@@ -1328,38 +1616,41 @@ def toggle(cfg, enabled):
         save(cfg)  # Reboots should now restore direct mode, even if cleanup is interrupted.
         detach(cfg)
         set_dns(cfg, False)
+        dns_down()
         stop_tunnel(cfg)
-        print("OFF: Outline exits directly through A. This mode persists across reboots. "
-              "The AnyConnect session stays valid until the gateway's idle timeout; 'logout' ends it now.")
+        print("OFF: clients have no company access; everything else still exits through A. This mode persists "
+              "across reboots. The AnyConnect session stays valid until the gateway's idle timeout; "
+              "'logout' ends it now.")
         return
     was_enabled = cfg["enabled"]
     try:
         ensure_tunnel(cfg)
-        upstream = test_upstream(cfg)
+        ref = test_upstream(cfg)
+        dns_up(cfg)
         set_dns(cfg, True)
         attach(cfg)
-        actual = test_container(cfg, upstream)
-        test_amnezia_all(cfg, upstream)
+        test_container(cfg, ref)
+        test_amnezia_all(cfg, ref)
         cfg["enabled"] = True
         save(cfg)
     except BaseException:
         if not was_enabled:
             detach(cfg)
             set_dns(cfg, False)
+            dns_down()
             stop_tunnel(cfg)
             print("Activation failed; restored direct mode through A.", file=sys.stderr)
         # If already on, leave guards in place; do not fail open after a failed check.
         raise
-    print(f"ON: Outline container exits via {actual}. Reconnect existing clients. This mode persists across reboots.")
+    print("ON: clients reach company networks through AnyConnect and resolve company names; everything else "
+          "exits directly through A. Reconnect existing clients. This mode persists across reboots.")
 
 
 def login(cfg, args):
     if cfg.get("transition") or not cfg.get("ready"):
         raise Error("Installation is incomplete; recover/uninstall first.")
     previous = load_session(required=False)
-    session = read_session(args, cfg["server"], previous)
-    if args.expected_exit_ip:
-        cfg["expected_exit"] = args.expected_exit_ip
+    session = read_session(args, cfg["server"], previous, cfg.get("authgroup"))
     # Saved first, so a controller restart in between already uses the new cookie.
     atomic(SESSION, json.dumps(session) + "\n")
     if previous and previous["cookie"] == session["cookie"]:
@@ -1368,15 +1659,15 @@ def login(cfg, args):
         end_session()  # Logs the replaced session off and frees its seat on the gateway.
     try:
         link = ensure_tunnel(cfg)
-        upstream = test_upstream(cfg)
+        ref = test_upstream(cfg)
         if cfg["enabled"]:
-            test_container(cfg, upstream)
-            test_amnezia_all(cfg, upstream)
-        save(cfg)
+            test_container(cfg, ref)
+            test_amnezia_all(cfg, ref)
     finally:
         if not cfg["enabled"]:
             stop_tunnel(cfg)
-    mode = "ON: clients exit through AnyConnect." if cfg["enabled"] else "Chaining is OFF; run 'anyconnect-chain on'."
+    mode = ("ON: clients reach company networks." if cfg["enabled"] else
+            "Chaining is OFF; run 'anyconnect-chain on'.")
     print(f"Logged in: VPN address {link['address']}. {mode}")
 
 
@@ -1389,7 +1680,29 @@ def logout(cfg):
     print("Logged off at the gateway." if ended else
           "The session was not connected; it was deleted here and expires on the gateway by itself.")
     if cfg["enabled"]:
-        print("Chaining is ON: clients have no internet until 'anyconnect-chain login'.")
+        print("Chaining is ON: clients have no company access until 'anyconnect-chain login'. "
+              "Everything else still works.")
+
+
+def domain_command(cfg, args):
+    """Company domains the gateway did not announce; their names go to company DNS too."""
+    name = clean_domain(args.name)
+    domains = cfg.setdefault("domains", [])
+    if args.action == "add":
+        if name in domains:
+            raise Error(f"{name} is already a company domain.")
+        domains.append(name)
+    else:
+        if name not in domains:
+            gateway = name in ((read_gateway() or {}).get("domains") or [])
+            raise Error(f"{name} comes from the gateway and cannot be removed." if gateway else
+                        f"{name} was not added.")
+        domains.remove(name)
+    save(cfg)
+    if cfg["enabled"] and cfg.get("ready"):
+        dns_up(cfg)
+    verb = "now resolve" if args.action == "add" else "no longer resolve"
+    print(f"Names under {name} {verb} through company DNS.")
 
 
 def session_expiry():
@@ -1401,12 +1714,12 @@ def session_expiry():
 def status(cfg):
     session = load_session(required=False)
     print(f"Desired mode: {'ON' if cfg['enabled'] else 'OFF'}; setup {'complete' if cfg.get('ready') else 'incomplete'}")
-    print(f"Outline: {cfg['container']}; gateway: {(session or {}).get('url') or cfg['server']}; DNS: {cfg['dns']}")
+    print(f"Outline: {cfg['container']}; gateway: {(session or {}).get('url') or cfg['server']}")
     if session:
         print("Session: saved " + time.strftime("%Y-%m-%d %H:%M", time.localtime(session["saved"])))
     else:
         print("Session: none. Run 'anyconnect-chain login'.")
-    for unit in (SERVICE, TUN_SERVICE):
+    for unit in (SERVICE, TUN_SERVICE, DNS_SERVICE):
         print(f"{unit}: " + run(["systemctl", "is-active", unit], check=False).stdout.strip())
     if session and session_rejected():
         print("The gateway rejected the session (expired or logged off). Run 'anyconnect-chain login'.")
@@ -1415,7 +1728,18 @@ def status(cfg):
         since = time.strftime("%Y-%m-%d %H:%M", time.localtime(link["since"]))
         print(f"Tunnel: {TUN} connected since {since}; VPN address {link['address']}; MTU {link['mtu']}")
     else:
-        print(f"Tunnel: {TUN} not connected" + ("; clients have no internet." if cfg["enabled"] else "."))
+        print(f"Tunnel: {TUN} not connected" + ("; company networks are blocked." if cfg["enabled"] else "."))
+    gw = read_gateway()
+    if gw:
+        updated = time.strftime("%Y-%m-%d %H:%M", time.localtime(gw["updated"]))
+        scope = "all traffic (no split list)" if gw.get("full") else f"{len(gw['networks'])} company networks"
+        print(f"Through AnyConnect: {scope}, as the gateway sent them on {updated}"
+              + (f"; {len(gw['excluded'])} excluded" if gw["excluded"] else ""))
+        print(f"Company DNS: {', '.join(gw['dns']) or 'none sent'}")
+    domains = company_domains(cfg, gw)
+    added = set(cfg.get("domains") or [])
+    print("Company domains: " + (", ".join(d + (" (added)" if d in added else "") for d in domains) or "none"))
+    print(f"Other names: {cfg['dns']}, directly from A")
     expiry = session_expiry()
     if expiry:
         print(f"Gateway: session authentication will expire at {expiry}")
@@ -1507,7 +1831,9 @@ def uninstall(cfg):
     run(["systemctl", "disable", "--now", SERVICE], check=False, timeout=90)
     current = inspect(cfg["container"])
     detach(cfg)
+    dns_down()
     stop_tunnel(cfg)
+    run(["ipset", "destroy", SET], check=False)
     if (current["Config"].get("Labels") or {}).get(LABEL) == "1":
         replace_container(cfg, current, original_payload(json.loads(BACKUP.read_text())))
         docker_exec(cfg, ["sh", "-c", "cat > /etc/resolv.conf"], input=RESOLV.read_text())
@@ -1539,22 +1865,29 @@ def parser():
     ipv4 = lambda s: str(ipaddress.IPv4Address(s))  # noqa: E731
     install = sub.add_parser("setup", help="install, log in and test; leave chaining OFF")
     install.add_argument("--server", required=True, help="AnyConnect gateway, e.g. https://vpn.example.com/group")
-    install.add_argument("--useragent", help="user agent openconnect sends, if the gateway requires one")
+    install.add_argument("--authgroup", help="login group to show in the login command, e.g. Employees")
+    install.add_argument("--useragent", default=USERAGENT,
+                         help=f"user agent openconnect sends (default: openconnect-sso's, {USERAGENT!r})")
     install.add_argument("--container", default="shadowbox")
     install.add_argument("--probe-address", default="198.18.254.2")
     install.add_argument("--dns", type=ipv4, default="1.1.1.1",
-                         help="resolver for Outline and Amnezia while ON, reached through AnyConnect")
+                         help="public resolver for all names outside company domains, reached directly from A")
+    install.add_argument("--domain", action="append", default=[],
+                         help="another company domain for company DNS (repeatable); the gateway's are included")
     install.add_argument("--install-deps", action="store_true",
-                         help="install missing curl/dig/iproute2/iptables/openconnect packages")
+                         help="install missing dnsutils/iproute2/iptables/ipset/openconnect/dnsmasq-base packages")
     session = sub.add_parser("login", help="store a new AnyConnect session cookie from a browser login and test it")
     for cmd in (install, session):
         cmd.add_argument("--auth-file", help="read the 'openconnect --authenticate' output from a file "
                                              "instead of a hidden prompt")
-        cmd.add_argument("--expected-exit-ip", type=ipv4, help="require this IPv4 exit address during tests")
+    domain = sub.add_parser("domain", help="send another company domain to company DNS, or stop")
+    domain_actions = domain.add_subparsers(dest="action", required=True)
+    domain_actions.add_parser("add", help="resolve names under this domain through company DNS").add_argument("name")
+    domain_actions.add_parser("remove", help="remove a domain added with 'domain add'").add_argument("name")
     for name, help_text in [("logout", "log the session off at the gateway and delete it here"),
                             ("on", "test, enable chaining, and persist ON mode"),
-                            ("off", "restore direct routing and persist OFF mode"),
-                            ("test", "test HTTPS/UDP through AnyConnect and, when ON, container egress"),
+                            ("off", "remove company routing and DNS, and persist OFF mode"),
+                            ("test", "test company DNS through AnyConnect and, when ON, from the containers"),
                             ("status", "show mode, session, tunnel, and packet counters"),
                             ("uninstall", "restore original Docker settings and remove this tool"),
                             ("recover", "recover an interrupted container replacement")]:
@@ -1568,7 +1901,7 @@ def parser():
     # Internal entry points are accepted but intentionally absent from public help.
     for name in ("_serve", "_tunnel", "_vpnc"):
         sub.add_parser(name)
-    sub.metavar = "{setup,login,logout,on,off,test,status,amnezia,uninstall,recover}"
+    sub.metavar = "{setup,login,logout,on,off,test,status,domain,amnezia,uninstall,recover}"
     return result
 
 
@@ -1594,6 +1927,8 @@ def dispatch(args):
         return test_command(cfg)
     if args.command == "amnezia":
         return amnezia_add(cfg, args) if args.action == "add" else amnezia_remove(cfg, args)
+    if args.command == "domain":
+        return domain_command(cfg, args)
     if args.command == "status":
         return status(cfg)
     if args.command == "uninstall":
