@@ -26,7 +26,7 @@ import tempfile
 import time
 import urllib.parse
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 ROOT = Path("/etc/anyconnect-chain")
 STATE = ROOT / "config.json"
 SESSION = ROOT / "session.json"
@@ -845,7 +845,7 @@ def refresh_bridges(cfg):
 # --- Tests ---------------------------------------------------------------------------------------
 
 # The gateway filters internet traffic, so nothing public can show the tunnel works. Company DNS
-# can: it is reachable only through the tunnel. An answer is a view: [status, [[mname, rname], ...]].
+# can: it is reachable only through the tunnel. An answer is a view: [status, [responsible mailbox, ...]].
 PUBLIC_NAME = "example.com"
 
 
@@ -855,15 +855,16 @@ def dig(server, name, rtype, *extra):
 
 
 def soa_view(answer):
-    """The SOA view of a dig reply, or None when no server answered."""
+    """The SOA view of a dig reply, or None when no server answered. The primary server's name is
+    left out: each Active Directory domain controller names itself there, and a company DNS address
+    can reach a different one per query. They share the zone's mailbox, which public DNS doesn't."""
     status = re.search(r"status: ([A-Z]+)", answer)
     if not status:
         return None
     # Line by line: dig's question line (";name. IN SOA") must not run into the next line.
     records = (re.search(r"\sIN\s+SOA\s+(\S+)\s+(\S+)", line) for line in answer.splitlines()
                if not line.startswith(";"))
-    soa = {(m.group(1).lower().rstrip("."), m.group(2).lower().rstrip(".")) for m in records if m}
-    return [status.group(1), [list(item) for item in sorted(soa)]]
+    return [status.group(1), sorted({m.group(2).lower().rstrip(".") for m in records if m})]
 
 
 def resolved(answer):
@@ -884,20 +885,14 @@ def test_upstream(cfg):
     if not gw:
         raise Error("The gateway's networks are unknown. Reconnect: 'anyconnect-chain login'.")
     domain = (company_domains(cfg, gw) or ["."])[0]
-    ref = {"server": None, "domain": domain, "view": None, "views": [], "compare": False}
+    ref = {"server": None, "domain": domain, "view": None, "compare": False}
     scope = "all traffic (no split list)" if gw.get("full") else f"{len(gw['networks'])} company networks"
     for server in gw["dns"]:
         view = soa_view(ask(dig(server, domain, "SOA", "-b", cfg["probe"])))
-        if not view:
-            continue
-        # Every server's answer: dnsmasq may ask any of them, and Active Directory domain
-        # controllers each name themselves as the SOA's primary server.
-        ref["views"].append(view)
-        if not ref["server"]:
+        if view:
             # Without a company domain there is no name to compare clients' answers on.
             ref.update(server=server, view=view, compare=domain != ".")
-            if not ref["compare"]:
-                break
+            break
     if ref["server"]:
         print(f"PASS: AnyConnect carries {scope}; company DNS {ref['server']} answered {ref['view'][0]} "
               f"for {domain} through the tunnel.", flush=True)
@@ -910,24 +905,15 @@ def test_upstream(cfg):
     return ref
 
 
-def unique_views(views):
-    result = []
-    for view in views:
-        if view not in result:
-            result.append(view)
-    return result
-
-
 def check_views(who, cfg, ref, direct, public, other):
     """direct: company DNS asked by address; public: a company name asked of the public resolver,
     which dnsmasq answers; other: a public name through the same path."""
     if ref["server"] and direct is None:
         raise Error(f"{who} cannot reach company DNS {ref['server']} through AnyConnect.")
     if ref["compare"]:
-        company = unique_views(ref["views"] + [direct])
-        if public not in company:
+        if public not in (ref["view"], direct):
             raise Error(f"{who}: {ref['domain']} asked of {cfg['dns']} did not get company DNS's answer "
-                        f"({public}, expected {' or '.join(map(str, company))}). See: journalctl -u {DNS_SERVICE}")
+                        f"({public}, expected {ref['view']}). See: journalctl -u {DNS_SERVICE}")
     if other is not True:
         raise Error(f"{who} cannot resolve public names through {cfg['dns']} ({other}).")
     reach = "reaches company DNS through AnyConnect; " if ref["server"] else ""
@@ -955,7 +941,7 @@ def test_amnezia(cfg, ref):
     if resolver:
         # A warning, not a failure: clients with other DNS settings work either way.
         view = soa_view(ask(ns + dig(resolver, ref["domain"], "SOA")))
-        if view in unique_views(ref["views"] + [direct]):
+        if view in (ref["view"], direct):
             print(f"PASS: Lookups sent to AmneziaDNS ({resolver}) are redirected; company names get company "
                   "answers.", flush=True)
         else:

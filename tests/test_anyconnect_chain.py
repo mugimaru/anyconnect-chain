@@ -57,27 +57,28 @@ def gateway(**changes):
 
 
 def ref(**changes):
-    view = ["NOERROR", [["dc1.corp.example.com", "hostmaster.corp.example.com"]]]
-    result = {"server": "10.53.0.1", "domain": "corp.example.com", "compare": True, "view": view, "views": [view]}
+    result = {"server": "10.53.0.1", "domain": "corp.example.com", "compare": True,
+              "view": ["NOERROR", ["hostmaster.corp.example.com"]]}
     result.update(changes)
     return result
 
 
-def reply(status, soa=None, answers=0):
+def reply(status, soa=None, answers=0, rname="hostmaster.corp.example.com"):
     """Enough of dig's output for the parser, in dig's layout."""
     text = (f";; ->>HEADER<<- opcode: QUERY, status: {status}, id: 4321\n"
             f";; flags: qr rd ra; QUERY: 1, ANSWER: {answers or int(bool(soa))}, AUTHORITY: 0, ADDITIONAL: 1\n"
             # The question line once ran into the next line's ";; ANSWER".
             ";; QUESTION SECTION:\n;corp.example.com.\t\tIN\tSOA\n\n")
     if soa:
-        text += f";; ANSWER SECTION:\ncorp.example.com.\t3600\tIN\tSOA\t{soa}. hostmaster.corp.example.com. 42 900 600 86400 3600\n"
+        text += f";; ANSWER SECTION:\ncorp.example.com.\t3600\tIN\tSOA\t{soa}. {rname}. 42 900 600 86400 3600\n"
     return text
 
 
 TIMEOUT = ";; connection timed out; no servers could be reached\n"
 COMPANY_SOA = reply("NOERROR", "dc1.corp.example.com")
+# Active Directory: each domain controller names itself as the primary server.
 SECOND_DC_SOA = reply("NOERROR", "dc2.corp.example.com")
-PUBLIC_SOA = reply("NOERROR", "ns1.public-dns.example")
+PUBLIC_SOA = reply("NOERROR", "ns1.public-dns.example", rname="dns-admin.public-dns.example")
 
 
 def session():
@@ -647,7 +648,9 @@ class CompanyDns(unittest.TestCase):
 
 class Checks(unittest.TestCase):
     def test_reply_parsing(self):
-        self.assertEqual(ac.soa_view(COMPANY_SOA), ["NOERROR", [["dc1.corp.example.com", "hostmaster.corp.example.com"]]])
+        self.assertEqual(ac.soa_view(COMPANY_SOA), ["NOERROR", ["hostmaster.corp.example.com"]])
+        self.assertEqual(ac.soa_view(SECOND_DC_SOA), ac.soa_view(COMPANY_SOA))
+        self.assertNotEqual(ac.soa_view(PUBLIC_SOA), ac.soa_view(COMPANY_SOA))
         self.assertEqual(ac.soa_view(reply("NXDOMAIN")), ["NXDOMAIN", []])
         self.assertEqual(ac.soa_view(";; ->>HEADER<<- status: NOERROR\n;corp.example.com. IN SOA\n;; Query time: 1 msec\n"),
                          ["NOERROR", []])
@@ -671,12 +674,10 @@ class Checks(unittest.TestCase):
         self.assertTrue(result["compare"])
         self.assertTrue(all(args[args.index("-b") + 1] == "198.18.254.2" for args in asked))
 
-    def test_keeps_every_company_servers_answer(self):
-        # Active Directory: each domain controller names itself as the SOA's primary server.
+    def test_first_answering_server_is_the_reference(self):
         result, asked = self.upstream({"10.53.0.1": COMPANY_SOA, "10.53.0.2": SECOND_DC_SOA})
         self.assertEqual(result["server"], "10.53.0.1")
-        self.assertEqual(result["views"], [ac.soa_view(COMPANY_SOA), ac.soa_view(SECOND_DC_SOA)])
-        self.assertEqual(len(asked), 2)
+        self.assertEqual(len(asked), 1)
 
     def test_silent_company_dns_fails(self):
         with self.assertRaises(ac.Error) as raised:
@@ -694,10 +695,9 @@ class Checks(unittest.TestCase):
 
     def test_views(self):
         company = ref()["view"]
-        second = ac.soa_view(SECOND_DC_SOA)
         with patch("sys.stdout"):
             ac.check_views("x", cfg(), ref(), company, company, True)
-            ac.check_views("x", cfg(), ref(views=[company, second]), company, second, True)  # another DC
+            ac.check_views("x", cfg(), ref(), company, ac.soa_view(SECOND_DC_SOA), True)  # another DC
             ac.check_views("x", cfg(), ref(compare=False), ["REFUSED", []], None, True)
         for direct, public, other in ((None, company, True), (company, ["NXDOMAIN", []], True),
                                       (company, ac.soa_view(PUBLIC_SOA), True), (company, company, "SERVFAIL")):

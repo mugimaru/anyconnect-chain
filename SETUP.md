@@ -15,7 +15,7 @@ Clients keep the same Amnezia configs. With chaining on:
 - **When the VPN session expires**, company access stops until someone logs in again. Everything else keeps working.
 - **The Amnezia container isn't touched.** The tool only adds routing and firewall rules next to it, and removes them on `off` or `uninstall`.
 
-> **Status:** version 2.0.0. Setup and the VPN login of version 1 worked on a real server; version 2 changes how traffic is routed and hasn't run on a real server yet.
+> **Status:** version 2.0.1. Setup, login and the tunnel's DNS check have run on a real server; turning chaining on is being tested there now.
 
 **Time needed:** about 20 minutes, plus a re-login whenever the VPN session expires (often every 12 hours).
 

@@ -93,7 +93,7 @@ Setup options:
 
 The gateway filters internet traffic through the tunnel, so no public service can show that traffic goes through it. Company DNS can: it is reachable only through the tunnel. Each test asks for the SOA record of the first company domain:
 
-1. From A, sourced from the probe address (routes only into the tunnel): company DNS must answer. Every company DNS server is asked, because Active Directory domain controllers each name themselves in the answer.
+1. From A, sourced from the probe address (routes only into the tunnel): company DNS must answer. Answers are compared by the zone's responsible mailbox, not its primary server: each Active Directory domain controller names itself there, and one company DNS address can reach a different controller per query.
 2. Through the local forwarder: one of those answers, and public names resolve.
 3. From inside the Amnezia container's network namespace: company DNS answers directly; the same name asked of the public resolver gets one of **company DNS's** answers (proving redirection); a public name resolves.
 4. If Amnezia's own resolver (`amnezia-dns`) runs on the same network, the company name asked of it too. This only warns when it fails, because only clients with the app's AmneziaDNS setting use it.
