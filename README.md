@@ -12,7 +12,7 @@ Run the tool **on A only**.
 
 - **Only company networks go through AnyConnect**: the networks the gateway tells the Cisco client to route (its split-tunnel list), refreshed on every connect.
 - **Only Amnezia's traffic uses it.** A itself and other containers keep their normal routes.
-- **Company names resolve through company DNS**: names under the gateway's default domain, plus any domains you add. All other lookups go to a public resolver directly from A, so the company never sees them.
+- **Company names resolve through company DNS**: names under the gateway's default domain, plus any domains you add. All other lookups go to a public resolver directly from A, so the company never sees them. Or, with `anyconnect-chain dns all`, every lookup goes to company DNS while the tunnel is up, as with the Cisco client.
 - **No container is changed.** The tool adds routing and firewall rules around the Amnezia container's Docker network; Amnezia keeps working the same way when chaining is off or uninstalled.
 - **When the VPN session ends, only company access stops.** Company destinations are blocked rather than sent out directly; browsing keeps working.
 
@@ -85,6 +85,7 @@ Setup options:
 | `sudo anyconnect-chain test` | Ask company DNS through the tunnel; when ON, also through the local forwarder and from inside the container. |
 | `sudo anyconnect-chain status` | Mode, session, tunnel, the gateway's networks/DNS/domains and announced expiry, the container's networks, firewall counters. |
 | `sudo anyconnect-chain domain add NAME` / `remove NAME` | Resolve another company domain through company DNS, or stop. |
+| `sudo anyconnect-chain dns all` / `dns company` | Resolve every name through company DNS while the tunnel is up, as the Cisco client does; or only company domains (the default). |
 | `sudo anyconnect-chain uninstall` | Remove the rules, services and files. |
 
 **OFF means Amnezia works as before, without company access.** `test` in OFF mode connects temporarily, then disconnects.
@@ -112,7 +113,7 @@ The gateway decides how long a session lasts: its session timeout, idle timeout,
 - **Which traffic:** `mangle/PREROUTING` marks new connections arriving from the Amnezia container's Docker bridge (`AC_MARK`, conntrack direction ORIGINAL). Replies to clients' inbound VPN packets are the other direction and stay unmarked, so they keep A's normal route even when a client's address is in a company network.
 - **Where it goes:** two `ip rule`s apply to marked packets only. Priority `20878` looks up the main table without its default route, so A's own networks (LAN, Docker bridges) win. Priority `20879` looks up table `20879`, which holds the gateway's networks via `ocac0`. Anything else finds no route there and falls through to A's normal default route.
 - **Fail closed:** each company network also has an `unreachable` route in table `20879` with a higher metric. It outlasts the tunnel, so while openconnect is down company destinations are refused rather than sent out directly. The gateway's list is saved to `/etc/anyconnect-chain/gateway.json` on every connect and loaded at boot. Excluded networks (`CISCO_SPLIT_EXC`) get `throw` routes. A gateway that sends no split list tunnels everything, as the Cisco client would.
-- **DNS:** `nat/PREROUTING` redirects DNS (UDP/TCP 53) from the bridge to dnsmasq on the bridge's gateway address, port `20853` (`AC_DNS`; `AC_DNS_IN` accepts it in `filter/INPUT`). dnsmasq sends company domains to company DNS and everything else to `--dns` directly from A. IPv6 DNS from the bridge is rejected (`AC_V6`), so clients fall back to IPv4.
+- **DNS:** `nat/PREROUTING` redirects DNS (UDP/TCP 53) from the bridge to dnsmasq on the bridge's gateway address, port `20853` (`AC_DNS`; `AC_DNS_IN` accepts it in `filter/INPUT`). dnsmasq sends company domains to company DNS and everything else to `--dns` directly from A. In `dns all` mode, everything goes to company DNS while openconnect is connected; the tunnel script switches other names back to `--dns` when it disconnects or starts reconnecting, so a stalled tunnel never stalls browsing. Company domains never go to `--dns`. IPv6 DNS from the bridge is rejected (`AC_V6`), so clients fall back to IPv4.
 - dnsmasq asks company DNS from the probe address, which lives on `lo` and routes only through table `20879` (priority `20880`). While the tunnel is down those queries fail as unreachable; company names are never sent to the public resolver. Without known company DNS servers, company domains are answered locally (NXDOMAIN).
 - openconnect runs this tool as its `--script` instead of `vpnc-script`. It configures only `ocac0`, table `20879` and its own chains: **A's own routes and DNS are never changed**, so SSH and Amnezia's inbound port keep working.
 - `nat/POSTROUTING` rewrites the source of everything leaving `ocac0` to the address the gateway assigned (`AC_NAT`). TCP MSS is clamped both ways on `ocac0` (`AC_MSS_OUT`, `AC_MSS_IN`) to the tunnel MTU.
@@ -162,13 +163,13 @@ sudo journalctl -u anyconnect-chain-dns.service -n 60 --no-pager
 | `Company DNS (…) did not answer through the tunnel` | The tunnel connected but company DNS is unreachable. Check the tunnel journal. |
 | `… did not get company DNS's answer` | Lookups are not redirected or dnsmasq is not using company DNS. Check the DNS journal. |
 | `WARNING: Clients that use AmneziaDNS …` | Their lookups go to the `amnezia-dns` container without passing this tool. Turn off **Use AmneziaDNS** in the Amnezia app and reconnect; share configs again for clients that use config files. |
-| A company name doesn't resolve on a client | Use the full name; turn off Private DNS / Secure DNS on that client; or `domain add` its domain. |
+| A company name doesn't resolve on a client | Use the full name; turn off Private DNS / Secure DNS on that client; `domain add` its domain, or switch to `dns all`. |
 
 If `on` fails while previously OFF, chaining stays off. If a test fails while already ON, the blocks stay in place. Use `off` when you want everything removed.
 
 ## Validation included with this package
 
-**78 automated regression tests** cover login parsing and redaction, keeping the cookie out of argv, the vpnc script's order (gateway list, NAT, routes), the routing table plan and its stale-route cleanup, parsing the gateway's split list, DNS and domains, dnsmasq's configuration and its fail-closed company servers, the marking and DNS rules per bridge, finding the container and its bridges, the DNS checks (including answers from different domain controllers and the AmneziaDNS warning), the ON/OFF/boot order, setup without container changes, and refusing to touch a version 1 installation.
+**82 automated regression tests** cover login parsing and redaction, keeping the cookie out of argv, the vpnc script's order (gateway list, NAT, routes), the routing table plan and its stale-route cleanup, parsing the gateway's split list, DNS and domains, dnsmasq's configuration and its fail-closed company servers, `dns all` switching with the tunnel's state, the marking and DNS rules per bridge, finding the container and its bridges, the DNS checks (including answers from different domain controllers and the AmneziaDNS warning), the ON/OFF/boot order, setup without container changes, and refusing to touch a version 1 installation.
 
 Version 1 ran on a real VM up to `login` and `on`. Version 2 has **not** been run on a real VM yet; the tests mock openconnect, Docker, systemd, dnsmasq and the network.
 

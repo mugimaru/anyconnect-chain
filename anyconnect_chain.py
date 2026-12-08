@@ -26,7 +26,7 @@ import tempfile
 import time
 import urllib.parse
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 ROOT = Path("/etc/anyconnect-chain")
 STATE = ROOT / "config.json"
 SESSION = ROOT / "session.json"
@@ -299,7 +299,9 @@ def tunnel_exec(cfg):
     """systemd ExecStart: openconnect replaces this process and reads the cookie from a pipe."""
     session = load_session()
     tun_up(cfg)
+    # A killed run left its link and servers behind; nothing is connected yet.
     LINK.unlink(missing_ok=True)
+    dns_follow(cfg, read_gateway(), False)
     args = openconnect_args(cfg, session)
     read, write = os.pipe()
     os.write(write, (session["cookie"] + "\n").encode())
@@ -425,17 +427,21 @@ def company_domains(cfg, gw):
     return unique(((gw or {}).get("domains") or []) + (cfg.get("domains") or []))
 
 
-def dns_servers_text(cfg, gw):
-    """Company domains for dnsmasq: asked of company DNS from the probe address, which routes
-    only through the tunnel (see tun_up). Without known servers they are answered locally, never publicly."""
+def dns_servers_text(cfg, gw, connected):
+    """dnsmasq's upstream servers. Company DNS is asked from the probe address, which routes only
+    through the tunnel (see tun_up). Company domains always go there; without known servers they
+    are answered locally, never publicly. Other names go to cfg['dns'], or, in 'dns all' mode and
+    while connected, to company DNS as with the Cisco client."""
+    via = [f"{address}@{cfg['probe']}" for address in (gw or {}).get("dns") or []]
+    lines = []
     domains = company_domains(cfg, gw)
-    if not domains:
-        return "# No company domains.\n"
-    path = "/" + "/".join(domains) + "/"
-    servers = (gw or {}).get("dns") or []
-    if not servers:
-        return f"server={path}\n"
-    return "".join(f"server={path}{address}@{cfg['probe']}\n" for address in servers)
+    if domains:
+        path = "/" + "/".join(domains) + "/"
+        lines += [f"server={path}{server}" for server in via] or [f"server={path}"]
+    # While the tunnel is down or reconnecting, the public resolver keeps browsing working.
+    lines += [f"server={server}" for server in via] if cfg.get("dns_all") and connected and via else \
+        [f"server={cfg['dns']}"]
+    return "".join(line + "\n" for line in lines)
 
 
 def runtime_dir():
@@ -443,9 +449,24 @@ def runtime_dir():
     RUNTIME.chmod(0o755)  # The services' umask would leave it private.
 
 
-def write_dns_servers(cfg, gw):
+def write_dns_servers(cfg, gw, connected):
+    """True when the servers file changed."""
+    text = dns_servers_text(cfg, gw, connected)
+    try:
+        if DNS_SERVERS.read_text() == text:
+            return False
+    except OSError:
+        pass
     runtime_dir()
-    atomic(DNS_SERVERS, dns_servers_text(cfg, gw), 0o644)
+    atomic(DNS_SERVERS, text, 0o644)
+    return True
+
+
+def dns_follow(cfg, gw, connected):
+    """Point dnsmasq at the servers for the tunnel's state. SIGHUP re-reads the file and empties
+    the cache; it is sent only while dnsmasq runs (ON) and only when the servers changed."""
+    if write_dns_servers(cfg, gw, connected):
+        run(["systemctl", "try-reload-or-restart", DNS_SERVICE], check=False, timeout=30)
 
 
 def dns_conf(cfg):
@@ -453,17 +474,17 @@ def dns_conf(cfg):
     lines = ["# Written by anyconnect-chain.", f"port={DNS_PORT}"] + [f"listen-address={a}" for a in listen]
     # bind-dynamic: a Docker bridge address may appear after dnsmasq starts.
     lines += ["bind-dynamic", "no-resolv", "no-hosts", f"pid-file={DNS_PID}", "user=nobody", "group=nogroup",
-              "cache-size=1000", f"server={cfg['dns']}", f"servers-file={DNS_SERVERS}"]
+              "cache-size=1000", f"servers-file={DNS_SERVERS}"]
     return "\n".join(lines + [""])
 
 
 def dns_up(cfg):
-    """Start (or refresh) dnsmasq for clients: company domains to company DNS, the rest to cfg['dns']."""
+    """Start (or refresh) dnsmasq for clients: company domains to company DNS, the rest as dns_servers_text says."""
     conf = dns_conf(cfg)
     changed = not DNS_CONF.exists() or DNS_CONF.read_text() != conf
     if changed:
         atomic(DNS_CONF, conf)
-    write_dns_servers(cfg, read_gateway())
+    write_dns_servers(cfg, read_gateway(), read_link() is not None)
     # SIGHUP re-reads the servers file; a new configuration needs a restart.
     run(["systemctl", "restart" if changed else "reload-or-restart", DNS_SERVICE], timeout=30)
 
@@ -534,16 +555,16 @@ def link_up(cfg, env):
     sync_routes(gw, connected=True)
     atomic(LINK, json.dumps(link) + "\n", 0o644)
     # The gateway may have sent other DNS servers or domains this time.
-    write_dns_servers(cfg, gw)
-    run(["systemctl", "try-reload-or-restart", DNS_SERVICE], check=False, timeout=30)
+    dns_follow(cfg, gw, True)
     print(f"Connected: VPN address {address}, MTU {mtu}; {len(gw['networks'])} company networks, "
           f"{len(gw['dns'])} DNS servers.", flush=True)
 
 
-def link_down():
+def link_down(cfg):
     LINK.unlink(missing_ok=True)
     link_chains(None)
     # The tunnel's routes go with its device; the unreachable ones stay.
+    dns_follow(cfg, read_gateway(), False)
 
 
 def vpnc(cfg, env):
@@ -554,13 +575,19 @@ def vpnc(cfg, env):
         raise Error(f"openconnect used {env.get('TUNDEV')}, not {TUN}.")
     if reason == "connect":
         link_up(cfg, env)
-    elif reason == "reconnect" and env.get("INTERNAL_IP4_ADDRESS"):
+    elif reason == "attempt-reconnect":
+        # Lookups must not wait on a stalled tunnel.
+        dns_follow(cfg, read_gateway(), False)
+    elif reason == "reconnect":
         current = read_link()
-        if not current or current["address"] != env["INTERNAL_IP4_ADDRESS"]:
+        address = env.get("INTERNAL_IP4_ADDRESS")
+        if address and (not current or current["address"] != address):
             link_up(cfg, env)
+        elif current:
+            dns_follow(cfg, read_gateway(), True)
     elif reason == "disconnect":
-        link_down()
-    # pre-init and attempt-reconnect need nothing: the host's own routes are never changed.
+        link_down(cfg)
+    # pre-init needs nothing: the host's own routes are never changed.
 
 
 # --- Tunnel service ------------------------------------------------------------------------------
@@ -1126,6 +1153,19 @@ def domain_command(cfg, args):
     print(f"Names under {name} {verb} through company DNS.")
 
 
+def dns_command(cfg, args):
+    """Where names outside company domains go: the public resolver, or company DNS as with the Cisco client."""
+    cfg["dns_all"] = args.mode == "all"
+    save(cfg)
+    if cfg["enabled"]:
+        dns_up(cfg)
+    if cfg["dns_all"]:
+        print("While the tunnel is up, all names resolve through company DNS, as with the Cisco client, so the "
+              f"company sees every lookup. While it is down or reconnecting, other names use {cfg['dns']}.")
+    else:
+        print(f"Only company domains resolve through company DNS; other names use {cfg['dns']} directly from A.")
+
+
 def session_expiry():
     out = run(["journalctl", "-u", TUN_SERVICE, "-o", "cat", "-n", "500", "--no-pager"], check=False).stdout
     found = re.findall(r"Session authentication will expire at (.+)", out)
@@ -1161,7 +1201,8 @@ def status(cfg):
     domains = company_domains(cfg, gw)
     added = set(cfg.get("domains") or [])
     print("Company domains: " + (", ".join(d + (" (added)" if d in added else "") for d in domains) or "none"))
-    print(f"Other names: {cfg['dns']}, directly from A")
+    print("Other names: " + (f"company DNS while connected, otherwise {cfg['dns']}" if cfg.get("dns_all") else
+                             f"{cfg['dns']}, directly from A"))
     expiry = session_expiry()
     if expiry:
         print(f"Gateway: session authentication will expire at {expiry}")
@@ -1268,7 +1309,7 @@ def setup(args):
     container, bridges, probe = preflight(args)
     cfg = {"version": VERSION, "container": container, "bridges": bridges, "server": server,
            "authgroup": args.authgroup, "useragent": args.useragent, "probe": probe, "dns": args.dns,
-           "domains": domains, "enabled": False}
+           "domains": domains, "dns_all": False, "enabled": False}
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     ROOT.chmod(0o700)
     save(cfg)
@@ -1311,6 +1352,9 @@ def parser():
     domain_actions = domain.add_subparsers(dest="action", required=True)
     domain_actions.add_parser("add", help="resolve names under this domain through company DNS").add_argument("name")
     domain_actions.add_parser("remove", help="remove a domain added with 'domain add'").add_argument("name")
+    resolver = sub.add_parser("dns", help="resolve all names through company DNS while connected, or only "
+                                          "company domains")
+    resolver.add_argument("mode", choices=("all", "company"))
     for name, help_text in [("logout", "log the session off at the gateway and delete it here"),
                             ("on", "test, enable chaining, and persist ON mode"),
                             ("off", "remove company routing and DNS, and persist OFF mode"),
@@ -1339,6 +1383,7 @@ def dispatch(args):
         "off": lambda: toggle(cfg, False),
         "test": lambda: test_command(cfg),
         "domain": lambda: domain_command(cfg, args),
+        "dns": lambda: dns_command(cfg, args),
         "status": lambda: status(cfg),
         "uninstall": lambda: uninstall(cfg),
     }

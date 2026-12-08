@@ -15,7 +15,7 @@ Clients keep the same Amnezia configs. With chaining on:
 - **When the VPN session expires**, company access stops until someone logs in again. Everything else keeps working.
 - **The Amnezia container isn't touched.** The tool only adds routing and firewall rules next to it, and removes them on `off` or `uninstall`.
 
-> **Status:** version 2.0.1. Setup, login and the tunnel's DNS check have run on a real server; turning chaining on is being tested there now.
+> **Status:** version 2.1.0. Setup, login and `on` have passed on a real server; `dns all` is new and not yet tried there.
 
 **Time needed:** about 20 minutes, plus a re-login whenever the VPN session expires (often every 12 hours).
 
@@ -216,7 +216,7 @@ The `session authentication will expire` line is the time you'll next need to lo
 | --- | --- |
 | The name doesn't resolve | Use the full name, not a short one like `wiki`. |
 | Works on one device, not another | Turn off **Private DNS** (Android) or **Secure DNS** / DNS over HTTPS (browsers) on that device, and **Use AmneziaDNS** in the Amnezia app if `on` warned about it. |
-| Names under another domain don't resolve | `sudo anyconnect-chain domain add thatdomain.example` |
+| Names under another domain don't resolve | `sudo anyconnect-chain domain add thatdomain.example`, or resolve everything through company DNS (step 7). |
 
 ### Recommended: test failure and reboot (during a quiet period)
 
@@ -261,6 +261,8 @@ To fix it:
 | Test the VPN, company DNS and the container | `sudo anyconnect-chain test` |
 | Resolve another company domain | `sudo anyconnect-chain domain add corp.example.net` |
 | Stop resolving it | `sudo anyconnect-chain domain remove corp.example.net` |
+| Resolve every name through company DNS | `sudo anyconnect-chain dns all` |
+| Back to company domains only | `sudo anyconnect-chain dns company` |
 | Turn company access off (pause) | `sudo anyconnect-chain off` |
 | Resume | `sudo anyconnect-chain on` |
 | End the VPN session now | `sudo anyconnect-chain logout` |
@@ -270,6 +272,18 @@ To fix it:
 `off` keeps the VPN session alive until the gateway's idle timeout, so a quick `off` then `on` doesn't need a new login. `logout` ends it immediately.
 
 The list of company networks comes from the gateway on every connect, so changes on the company side apply at the next login or reconnect.
+
+### Resolving everything through company DNS
+
+By default only company domains go to company DNS, so every internal domain the VPN doesn't announce needs `domain add`. To resolve every name through company DNS while the tunnel is up, as the Cisco client does:
+
+```bash
+sudo anyconnect-chain dns all
+```
+
+- The company then sees every lookup your Amnezia clients make, and its DNS decides the answers (including any filtering it does). Traffic still exits directly from VM A.
+- While the tunnel is down or reconnecting, names outside company domains use the public resolver again, so browsing keeps working.
+- `sudo anyconnect-chain dns company` switches back.
 
 ### Reinstalling or changing Amnezia
 

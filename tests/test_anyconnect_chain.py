@@ -189,11 +189,13 @@ class Session(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(ac, "LINK", Path(directory) / "link.json"), \
              patch.object(ac, "load_session", return_value=session()), patch.object(ac, "tun_up"), \
+             patch.object(ac, "read_gateway", return_value=gateway()), patch.object(ac, "dns_follow") as follow, \
              patch.object(ac.os, "dup2", side_effect=lambda fd, target: kept.append((os.dup(fd), target))), \
              patch.object(ac.os, "execvp", side_effect=lambda path, args: executed.append(args)):
             (Path(directory) / "link.json").write_text("{}")
             ac.tunnel_exec(cfg())
             self.assertFalse((Path(directory) / "link.json").exists())  # stale link from a killed run
+            self.assertIs(follow.call_args.args[2], False)  # not connected yet
         (fd, target), = kept
         with os.fdopen(fd) as stdin:
             self.assertEqual(stdin.read(), COOKIE + "\n")
@@ -358,7 +360,9 @@ class Link(unittest.TestCase):
             calls.append((["write " + Path(path).name], content))
         with tempfile.TemporaryDirectory() as directory, patch.object(ac, "LINK", Path(directory) / "link.json"), \
              patch.object(ac, "run", side_effect=run), patch.object(ac, "atomic", side_effect=write), \
-             patch.object(ac, "write_dns_servers", side_effect=lambda c, gw: calls.append((["write dns-servers"], gw))), \
+             patch.object(ac, "read_gateway", return_value=gateway()), \
+             patch.object(ac, "write_dns_servers",
+                          side_effect=lambda c, gw, connected: calls.append((["write dns-servers"], connected)) or True), \
              patch("sys.stdout"):
             ac.vpnc(cfg(), env)
         return calls
@@ -400,13 +404,23 @@ class Link(unittest.TestCase):
         restore = next(text for args, text in calls if args[0] == "iptables-restore")
         self.assertNotIn("-A ", restore)
         self.assertFalse(any(args[0] == "ip" for args, _ in calls))
+        self.assertIn((["write dns-servers"], False), calls)  # other names back to the public resolver
 
-    def test_reconnect_with_same_address_changes_nothing(self):
-        with patch.object(ac, "read_link", return_value={"address": "10.8.0.5"}), patch.object(ac, "link_up") as up:
+    def test_reconnect_with_same_address_only_restores_dns(self):
+        with patch.object(ac, "read_link", return_value={"address": "10.8.0.5"}), patch.object(ac, "link_up") as up, \
+             patch.object(ac, "read_gateway", return_value=gateway()), patch.object(ac, "dns_follow") as follow:
             ac.vpnc(cfg(), dict(self.ENV, reason="reconnect"))
             up.assert_not_called()
+            self.assertIs(follow.call_args.args[2], True)
             ac.vpnc(cfg(), dict(self.ENV, reason="reconnect", INTERNAL_IP4_ADDRESS="10.8.0.9"))
             up.assert_called_once()
+
+    def test_reconnect_attempt_falls_back_to_public_dns(self):
+        with patch.object(ac, "read_gateway", return_value=gateway()), patch.object(ac, "dns_follow") as follow, \
+             patch.object(ac, "run") as run:
+            ac.vpnc(cfg(), dict(self.ENV, reason="attempt-reconnect"))
+        self.assertIs(follow.call_args.args[2], False)
+        run.assert_not_called()  # routes stay
 
     def test_unexpected_device_or_missing_address_is_refused(self):
         with self.assertRaises(ac.Error):
@@ -415,7 +429,7 @@ class Link(unittest.TestCase):
             ac.vpnc(cfg(), dict(self.ENV, INTERNAL_IP4_ADDRESS=""))
 
     def test_other_reasons_do_nothing(self):
-        for reason in ("pre-init", "attempt-reconnect", "unknown"):
+        for reason in ("pre-init", "unknown"):
             with self.subTest(reason=reason), patch.object(ac, "run") as run:
                 ac.vpnc(cfg(), dict(self.ENV, reason=reason))
             run.assert_not_called()
@@ -598,21 +612,53 @@ class Docker(unittest.TestCase):
 class CompanyDns(unittest.TestCase):
     def test_company_domains_go_to_company_dns_from_the_probe_address(self):
         state = dict(cfg(), domains=["extra.example"])
-        self.assertEqual(ac.dns_servers_text(state, gateway()).splitlines(), [
-            "server=/corp.example.com/extra.example/10.53.0.1@198.18.254.2",
-            "server=/corp.example.com/extra.example/10.53.0.2@198.18.254.2"])
+        for connected in (True, False):
+            self.assertEqual(ac.dns_servers_text(state, gateway(), connected).splitlines(), [
+                "server=/corp.example.com/extra.example/10.53.0.1@198.18.254.2",
+                "server=/corp.example.com/extra.example/10.53.0.2@198.18.254.2",
+                "server=1.1.1.1"])
 
     def test_without_company_dns_names_are_answered_locally_not_publicly(self):
-        self.assertEqual(ac.dns_servers_text(cfg(), gateway(dns=[])), "server=/corp.example.com/\n")
-        self.assertNotIn("server=", ac.dns_servers_text(cfg(), gateway(domains=[])))
-        self.assertNotIn("server=", ac.dns_servers_text(cfg(), None))
+        self.assertEqual(ac.dns_servers_text(cfg(), gateway(dns=[]), True), "server=/corp.example.com/\nserver=1.1.1.1\n")
+        self.assertEqual(ac.dns_servers_text(cfg(), gateway(domains=[]), True), "server=1.1.1.1\n")
+        self.assertEqual(ac.dns_servers_text(cfg(), None, False), "server=1.1.1.1\n")
+
+    def test_dns_all_sends_everything_to_company_dns_only_while_connected(self):
+        state = dict(cfg(), dns_all=True)
+        self.assertEqual(ac.dns_servers_text(state, gateway(), True).splitlines()[2:], [
+            "server=10.53.0.1@198.18.254.2", "server=10.53.0.2@198.18.254.2"])
+        down = ac.dns_servers_text(state, gateway(), False).splitlines()
+        self.assertEqual(down[2:], ["server=1.1.1.1"])
+        self.assertTrue(all(line.startswith("server=/corp.example.com/") for line in down[:2]))  # never public
+        self.assertEqual(ac.dns_servers_text(state, gateway(dns=[]), True).splitlines()[-1], "server=1.1.1.1")
+
+    def test_dnsmasq_reloads_only_when_its_servers_change(self):
+        state = dict(cfg(), dns_all=True)
+        with tempfile.TemporaryDirectory() as directory, patch.object(ac, "RUNTIME", Path(directory)), \
+             patch.object(ac, "DNS_SERVERS", Path(directory) / "dns-servers"), patch.object(ac, "run") as run:
+            ac.dns_follow(state, gateway(), True)
+            ac.dns_follow(state, gateway(), True)
+            ac.dns_follow(state, gateway(), False)
+            ac.dns_follow(cfg(), gateway(), True)  # company mode: same servers either way
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["try-reload-or-restart"] * 2)
+
+    def test_dns_mode_can_be_switched(self):
+        state = cfg(True)
+        mode = lambda value: type("Args", (), {"mode": value})()  # noqa: E731
+        with patch.object(ac, "save") as save, patch.object(ac, "dns_up") as up, patch("sys.stdout"):
+            ac.dns_command(state, mode("all"))
+            self.assertTrue(state["dns_all"])
+            ac.dns_command(state, mode("company"))
+            self.assertFalse(state["dns_all"])
+        self.assertEqual((save.call_count, up.call_count), (2, 2))
+        self.assertEqual(ac.parser().parse_args(["dns", "all"]).mode, "all")
 
     def test_forwarder_listens_on_the_bridge_gateway(self):
         conf = ac.dns_conf(cfg()).splitlines()
         for line in (f"port={ac.DNS_PORT}", "listen-address=127.0.0.1", "listen-address=172.29.172.1",
-                     "bind-dynamic", "no-resolv", "no-hosts", "user=nobody", "server=1.1.1.1",
-                     f"servers-file={ac.DNS_SERVERS}"):
+                     "bind-dynamic", "no-resolv", "no-hosts", "user=nobody", f"servers-file={ac.DNS_SERVERS}"):
             self.assertIn(line, conf)
+        self.assertFalse(any(line.startswith("server=") for line in conf))  # all in the servers file
 
     def test_new_configuration_restarts_otherwise_reloads(self):
         moved = dict(cfg(), bridges=[dict(BRIDGE, gateway="172.30.0.1")])
