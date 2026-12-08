@@ -1,22 +1,23 @@
 # AnyConnect Chain: setup guide
 
-Give your Outline (and optionally Amnezia) users access to your company network through a Cisco AnyConnect VPN that your server keeps connected.
+Give your Amnezia VPN users access to your company network through a Cisco AnyConnect VPN that your server keeps connected.
 
 ```text
-                                           ┌→ company networks → AnyConnect gateway → company
-Outline / Amnezia client → your server (A) ┤
-                                           └→ everything else  → directly from A, as today
+                                  ┌→ company networks → AnyConnect gateway → company
+Amnezia client → your server (A) ─┤
+                                  └→ everything else  → directly from A, as today
 ```
 
-Clients keep using the same access keys. With chaining on:
+Clients keep the same Amnezia configs. With chaining on:
 
 - **Company sites and servers work** by their full names (e.g. `https://wiki.corp.example.com`). Only the networks your VPN gateway announces go through the VPN.
 - **Everything else is unchanged.** It still exits from VM A, and the company never sees those lookups.
 - **When the VPN session expires**, company access stops until someone logs in again. Everything else keeps working.
+- **The Amnezia container isn't touched.** The tool only adds routing and firewall rules next to it, and removes them on `off` or `uninstall`.
 
-> **Status:** version 1.2.0. The VPN login and connection were tried by hand against a real gateway; the tool itself has automated tests but hasn't been run on a real server yet. Plan for a maintenance window the first time.
+> **Status:** version 2.0.0. Setup and the VPN login of version 1 worked on a real server; version 2 changes how traffic is routed and hasn't run on a real server yet.
 
-**Time needed:** about 30 minutes, plus a re-login whenever the VPN session expires (often every 12 hours).
+**Time needed:** about 20 minutes, plus a re-login whenever the VPN session expires (often every 12 hours).
 
 ---
 
@@ -27,7 +28,7 @@ Clients keep using the same access keys. With chaining on:
 | What | Details |
 | --- | --- |
 | VM A | Ubuntu 22.04 or newer, with `sudo`. |
-| Outline on VM A | Installed with the standard Outline installer and working. Its Docker container is normally called `shadowbox`. |
+| Amnezia on VM A | Installed from the Amnezia app and working (AmneziaWG, WireGuard, XRay, …). Its container is called `amnezia-…`, e.g. `amnezia-awg2`. |
 | Your own computer | macOS or Linux, with a browser. It does the SSO login; VM A can't, because it has no browser. |
 | An AnyConnect account | SAML/SSO login, plus MFA if your organization uses it. |
 | Gateway address | What you type into the Cisco client, e.g. `vpn.example.com`. |
@@ -36,8 +37,8 @@ Clients keep using the same access keys. With chaining on:
 ### Check these
 
 - [ ] **VM A can reach the gateway** on TCP 443 (UDP 443 too, for better speed).
-- [ ] **outline-chain is not installed on VM A.** If it is, run `sudo outline-chain uninstall` first. Both tools manage the same Outline container.
-- [ ] **You have SSH access to VM A** that doesn't depend on Outline.
+- [ ] **You have SSH access to VM A** that doesn't depend on Amnezia.
+- [ ] **Version 1 of this tool is not installed.** If `sudo anyconnect-chain status` works today, run `sudo anyconnect-chain uninstall` first, with that installed copy. Version 1 recreated containers, and only its own copy can put them back.
 
 ---
 
@@ -103,13 +104,13 @@ Don't run the login yet; the cookie should be fresh. Step 4 tells you when.
    sudo python3 anyconnect_chain.py setup --install-deps --server https://vpn.example.com --authgroup GROUP
    ```
 
-   It checks the server, installs missing packages (`openconnect`, `ipset`, `dnsmasq-base`, `dnsutils`, …), and installs the tool as `/usr/local/sbin/anyconnect-chain`. It doesn't log in. Success ends with:
+   It checks VM A, finds the running Amnezia container, installs missing packages (`openconnect`, `dnsmasq-base`, `dnsutils`, …), and installs the tool as `/usr/local/sbin/anyconnect-chain`. It doesn't log in and doesn't change anything else. Success looks like:
 
    ```text
-   Setup complete. Chaining is OFF; Outline clients have no company access yet.
+   Setup complete for amnezia-awg2 on amnezia-dns-net (172.29.172.0/24). Chaining is OFF; nothing on A has changed yet.
    ```
 
-   During setup, Outline's container is recreated once with the same keys and settings. Connected clients may need to reconnect. With chaining off, Outline works exactly as before.
+   If several Amnezia VPN containers run, setup lists them; add `--container NAME` for the one your users connect to.
 
 2. **Start the login on VM A:**
 
@@ -148,10 +149,10 @@ Don't run the login yet; the cookie should be fresh. Step 4 tells you when.
 
 | Add this to `setup` | When |
 | --- | --- |
-| `--domain corp.example.net` | Company services also live under a domain the VPN doesn't announce. Repeat for each. You can add more later (step 8). |
+| `--container NAME` | More than one Amnezia VPN container runs. |
+| `--domain corp.example.net` | Company services also live under a domain the VPN doesn't announce. Repeat for each. You can add more later (step 7). |
 | `--dns 9.9.9.9` | You want a public resolver other than `1.1.1.1` for everything that isn't a company name. |
 | `--useragent "AnyConnect Windows 5.1.2.42"` | The connection fails right after login because the gateway checks the client version. |
-| `--container NAME` | Your Outline container isn't called `shadowbox`. |
 
 Pasting is awkward? `sudo anyconnect-chain login --auth-file /root/auth.txt` reads the three lines from a file only root can read. Delete the file afterwards.
 
@@ -168,17 +169,22 @@ Success looks like:
 ```text
 PASS: AnyConnect carries 104 company networks; company DNS 10.x.x.x answered NOERROR for corp.example.com through the tunnel.
 PASS: Local DNS reaches company DNS through AnyConnect; company names get company answers; public names resolve.
-PASS: Outline reaches company DNS through AnyConnect; company names get company answers; public names resolve.
-ON: clients reach company networks through AnyConnect and resolve company names; everything else exits directly through A. …
+PASS: amnezia-awg2 reaches company DNS through AnyConnect; company names get company answers; public names resolve.
+ON: Amnezia clients reach company networks through AnyConnect and resolve company names; everything else is unchanged. …
 ```
 
-If `on` fails, the server goes back to how it was before.
+If Amnezia's own DNS (`amnezia-dns`) is installed, one more line follows:
+
+- `PASS: Lookups sent to AmneziaDNS (…) are redirected …`: nothing to do.
+- `WARNING: Clients that use AmneziaDNS (…) will not resolve company names …`: chaining is on, but clients with the Amnezia app's **Use AmneziaDNS** setting on can't resolve company names. Turn that setting off in the app and reconnect. Clients that got a config file need a new one, shared with the setting off.
+
+If `on` fails, nothing stays changed and chaining stays off.
 
 ---
 
 ## 6. Check it with a real client
 
-1. On a phone or laptop, **reconnect** the Outline client (same access key as before).
+1. On a phone or laptop, **reconnect** the Amnezia client.
 2. Open a company page by its **full name**, e.g. `https://wiki.corp.example.com`. It should load.
 3. Open any public site. It should load as before.
 
@@ -191,24 +197,25 @@ sudo anyconnect-chain status
 Look for:
 
 ```text
-Desired mode: ON; setup complete
-Session: saved 2026-12-07 10:15
-Tunnel: ocac0 connected since 2026-12-07 10:15; VPN address 10.x.x.x; MTU 1390
-Through AnyConnect: 104 company networks, as the gateway sent them on 2026-12-07 10:15
+Mode: ON
+Session: saved 2026-12-08 10:15
+Tunnel: ocac0 connected since 2026-12-08 10:15; VPN address 10.x.x.x; MTU 1390
+Through AnyConnect: 104 company networks, as the gateway sent them on 2026-12-08 10:15
 Company DNS: 10.x.x.x, 10.y.y.y
 Company domains: corp.example.com
 Other names: 1.1.1.1, directly from A
 Gateway: session authentication will expire at …
+Amnezia container: amnezia-awg2; bridges br-… (172.29.172.0/24)
 ```
 
-The `Gateway:` line is the time you'll next need to log in again.
+The `session authentication will expire` line is the time you'll next need to log in again.
 
 ### If a company page doesn't open
 
 | What you see | Fix |
 | --- | --- |
 | The name doesn't resolve | Use the full name, not a short one like `wiki`. |
-| Works on one device, not another | Turn off **Private DNS** (Android) or **Secure DNS** / DNS over HTTPS (browsers) on that device. |
+| Works on one device, not another | Turn off **Private DNS** (Android) or **Secure DNS** / DNS over HTTPS (browsers) on that device, and **Use AmneziaDNS** in the Amnezia app if `on` warned about it. |
 | Names under another domain don't resolve | `sudo anyconnect-chain domain add thatdomain.example` |
 
 ### Recommended: test failure and reboot (during a quiet period)
@@ -217,7 +224,11 @@ The `Gateway:` line is the time you'll next need to log in again.
 sudo systemctl stop anyconnect-chain-tunnel
 ```
 
-Company pages should now **fail**, while public sites keep working. Company traffic is never sent out directly through VM A instead. The tunnel comes back on its own within about 30 seconds.
+Company pages should now **fail**, while public sites keep working. Company traffic is never sent out directly through VM A instead. Then reconnect; the VPN session is kept:
+
+```bash
+sudo systemctl start anyconnect-chain-tunnel
+```
 
 ```bash
 sudo reboot
@@ -227,25 +238,7 @@ After the reboot, run `sudo anyconnect-chain status` and repeat the client check
 
 ---
 
-## 7. Optional: Amnezia users too
-
-If VM A also runs Amnezia (AmneziaWG, XRay, …), give each protocol container the same company access:
-
-```bash
-sudo docker ps --format '{{.Names}}' | grep amnezia
-sudo anyconnect-chain amnezia add amnezia-awg
-```
-
-- Add each protocol container your users connect to.
-- Also add `amnezia-dns` if clients use Amnezia's DNS. Otherwise company names won't resolve for them.
-- Each `add` keeps a stopped backup copy (`ac-backup-…`) and a snapshot image (`anyconnect-chain/…`). Remove them yourself once clients work.
-- If you reinstall a protocol from the Amnezia app, the controller stops that container while chaining is on. Run `amnezia add` for it again.
-
-To undo: `sudo anyconnect-chain amnezia remove amnezia-awg`.
-
----
-
-## 8. Day to day
+## 7. Day to day
 
 ### When the VPN session expires
 
@@ -256,7 +249,7 @@ The gateway ends sessions after a while (often 12 hours after login, or after an
 
 To fix it:
 
-1. On your computer, run the login command from step 4.2 again.
+1. On your computer, run the login command from step 4.3 again.
 2. On VM A, run `sudo anyconnect-chain login` and paste the three lines.
 3. Wait for `Logged in: VPN address …`.
 
@@ -265,46 +258,42 @@ To fix it:
 | Task | Command |
 | --- | --- |
 | Check everything | `sudo anyconnect-chain status` |
-| Test the VPN, company DNS and the containers | `sudo anyconnect-chain test` |
+| Test the VPN, company DNS and the container | `sudo anyconnect-chain test` |
 | Resolve another company domain | `sudo anyconnect-chain domain add corp.example.net` |
 | Stop resolving it | `sudo anyconnect-chain domain remove corp.example.net` |
 | Turn company access off (pause) | `sudo anyconnect-chain off` |
 | Resume | `sudo anyconnect-chain on` |
 | End the VPN session now | `sudo anyconnect-chain logout` |
 | Replace the session (new login) | `sudo anyconnect-chain login` |
-| Remove everything and restore Outline as it was | `sudo anyconnect-chain uninstall` |
+| Remove everything | `sudo anyconnect-chain uninstall` |
 
 `off` keeps the VPN session alive until the gateway's idle timeout, so a quick `off` then `on` doesn't need a new login. `logout` ends it immediately.
 
 The list of company networks comes from the gateway on every connect, so changes on the company side apply at the next login or reconnect.
 
+### Reinstalling or changing Amnezia
+
+Amnezia can be updated or reinstalled from the app as usual. If the app recreates the container on a different Docker network, `status` says `The container's Docker networks changed`; run `sudo anyconnect-chain on` again. A reboot also picks up the new network.
+
 ### Updating the tool
 
 ```bash
 sudo install -m 755 anyconnect_chain.py /usr/local/sbin/anyconnect-chain
-sudo systemctl restart anyconnect-chain
+sudo anyconnect-chain on   # only if chaining is ON
 ```
 
-Clients reconnect within a few seconds; the VPN session is kept.
-
-### Upgrading Outline
-
-The tool turns off automatic updates for the Outline container while it manages it. To upgrade:
-
-1. `sudo anyconnect-chain uninstall`
-2. Upgrade Outline the usual way and confirm it works.
-3. Run setup again (step 4) and `on`. This needs a new login.
+The VPN session is kept, and clients stay connected.
 
 ---
 
-## 9. Troubleshooting
+## 8. Troubleshooting
 
 ### Logs
 
 ```bash
 sudo journalctl -u anyconnect-chain-tunnel -n 60 --no-pager   # the VPN connection
 sudo journalctl -u anyconnect-chain-dns -n 60 --no-pager      # company DNS forwarding
-sudo journalctl -u anyconnect-chain -n 60 --no-pager          # the controller
+sudo journalctl -u anyconnect-chain -n 60 --no-pager          # restoring ON mode at boot
 ```
 
 ### Common messages
@@ -312,14 +301,16 @@ sudo journalctl -u anyconnect-chain -n 60 --no-pager          # the controller
 | Message | Cause and fix |
 | --- | --- |
 | `Missing packages: …` | Add `--install-deps` to `setup`. |
-| `outline-chain is installed here …` | Run `sudo outline-chain uninstall`, then setup again. |
+| `An installation by version 1 is present …` | Run `sudo anyconnect-chain uninstall` with the installed version 1 copy, then setup again. |
+| `Name the Amnezia VPN container with --container …` | None or several Amnezia VPN containers run. Start yours, or add `--container NAME`. |
 | `no such child: sso-v2-login` (on your computer) | Add `--authgroup GROUP` to the openconnect-sso command (step 3 shows how to find it). |
 | `Paste all the lines …` / `FINGERPRINT is missing` | Only part of the output was pasted. Paste every line the login tool printed. |
-| `The gateway rejected the session` | The session expired or was logged off. Log in again on your computer, then run `login`. |
+| `The gateway rejected the session` | The session expired or was logged off, or the cookie waited too long. Log in again on your computer, then run `login`. |
 | `openconnect exited` | Read the tunnel log. A version check is common: set up again with `--useragent`. |
 | `openconnect did not connect within 60 seconds` | VM A can't reach the gateway on 443, or the gateway is slow. Check firewalls, then the tunnel log. |
 | `Company DNS (…) did not answer through the tunnel` | The VPN connected but company DNS can't be reached through it. Check the tunnel log. |
 | `… did not get company DNS's answer` | Company-name lookups aren't being forwarded. Check the DNS log. |
+| `WARNING: Clients that use AmneziaDNS …` | See step 5. |
 | `UDP port 20853 is in use` | Another program uses the port this tool's DNS forwarder needs. |
 | `Another anyconnect-chain command is running.` | Wait for the other command to finish. |
 | `The probe address overlaps an existing route` | Set up again with `--probe-address 198.18.254.10` (any free address in `198.18.0.0/15`). |
